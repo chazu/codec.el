@@ -189,6 +189,23 @@ send when you stop`.
 Case and punctuation do not matter. In the middle of an utterance, as
 in "what does hold please do", the phrase is ordinary text.
 
+**Send it.** By default, codec sends each utterance when you stop
+talking. Set `codec-send-trigger` to `phrase`, or run
+`M-x codec-toggle-send-trigger`, to send only when you say "send it"
+(`codec-send-phrases`). The toggle command shows which mode is on.
+
+- In `phrase` mode, codec holds every utterance: it puts the text at
+  the end of the agent-shell prompt and does not send it. The mode line
+  shows `Codec:held`, and the message is `codec: held — say "send it"
+  to send`.
+- End an utterance with "send it", or say only "send it", to send the
+  full prompt as one voice prompt, with the preamble. codec removes the
+  phrase. If the agent is busy, the prompt goes to the queue.
+- A cancel phrase removes the text that codec inserted, as for a hold.
+  "hold please" only adds its utterance, as all utterances do.
+- In `silence` mode, "send it" at the end of an utterance sends a held
+  prompt at once. If nothing is held, the phrase is ordinary text.
+
 **Mode line.**
 
 | Text          | State     |
@@ -196,7 +213,7 @@ in "what does hold please do", the phrase is ordinary text.
 | `Codec:…`     | starting: loading the model |
 | `Codec:on`    | listening |
 | `Codec:muted` | muted     |
-| `Codec:held`  | holding a prompt; the next utterance sends it |
+| `Codec:held`  | holding a prompt; the next utterance (or "send it" in `phrase` mode) sends it |
 | `Codec:speaking` | speaking a summary; the listener is muted |
 | `Codec:err`   | the listener stopped; see `*codec-listener-log*` |
 
@@ -237,6 +254,8 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-cancel-phrases`      | `("scratch that" "cancel")` | Whole utterances that discard the queue. |
 | `codec-cancel-trailing-phrases` | `("scratch that" "never mind")` | Phrases that discard the utterance they end. |
 | `codec-hold-phrases`        | `("hold please")` | Phrases that put the utterance in the prompt without sending. |
+| `codec-send-trigger`        | `silence`       | `silence` sends when you stop talking; `phrase` holds each utterance until a send phrase. |
+| `codec-send-phrases`        | `("send it")`   | Phrases that send the held prompt. |
 | `codec-mode-line-states`    | see above       | Mode line text for each state. |
 | `codec-queue-retry-interval`| `1`             | Seconds between checks of a busy agent while utterances are queued. |
 | `codec-after-send-functions`| `nil`           | Called with the buffer and transcript after each voice prompt. |

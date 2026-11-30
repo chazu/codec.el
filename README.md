@@ -160,6 +160,35 @@ this list, so "how do I cancel" goes to the agent. A phrase in the
 middle of an utterance, as in "what does scratch that do", is ordinary
 text.
 
+**Hold.** End an utterance with "hold please" (`codec-hold-phrases`),
+or say only "hold please", to stop and think before codec sends. codec
+removes the phrase and puts what you said, with any queued utterances,
+in the agent-shell prompt. It does not send the prompt. The mode line
+shows `Codec:held`, and the message is `codec: held — keep talking; I
+send when you stop`.
+
+- The next utterance that ends with silence goes at the end of the held
+  text. Then codec sends the full prompt as one voice prompt, with the
+  preamble.
+- An utterance that ends with "hold please" again adds its text and
+  keeps the prompt held.
+- A cancel phrase, such as "scratch that", removes the held text from
+  the prompt and stops the hold. A trailing cancel phrase discards only
+  its utterance, and the prompt stays held.
+- If the agent is busy when codec must send, the prompt goes to the
+  queue, as other utterances do. If the agent is busy when you say
+  "hold please", codec keeps the text and puts it in the prompt when the
+  turn completes.
+- You can type in the prompt while it is held. codec sends the full
+  prompt input, with your typed text. A cancel removes only the text
+  that codec inserted. If you edit inside that text, the cancel leaves
+  it in the prompt.
+- Mute, `codec-mode` off, or a new target stops the hold. The held text
+  stays in the prompt, and `*codec-listener-log*` records it.
+
+Case and punctuation do not matter. In the middle of an utterance, as
+in "what does hold please do", the phrase is ordinary text.
+
 **Mode line.**
 
 | Text          | State     |
@@ -167,6 +196,7 @@ text.
 | `Codec:…`     | starting: loading the model |
 | `Codec:on`    | listening |
 | `Codec:muted` | muted     |
+| `Codec:held`  | holding a prompt; the next utterance sends it |
 | `Codec:speaking` | speaking a summary; the listener is muted |
 | `Codec:err`   | the listener stopped; see `*codec-listener-log*` |
 
@@ -206,6 +236,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-spoken-close`        | `"</spoken>"`   | Tag that closes the spoken summary. |
 | `codec-cancel-phrases`      | `("scratch that" "cancel")` | Whole utterances that discard the queue. |
 | `codec-cancel-trailing-phrases` | `("scratch that" "never mind")` | Phrases that discard the utterance they end. |
+| `codec-hold-phrases`        | `("hold please")` | Phrases that put the utterance in the prompt without sending. |
 | `codec-mode-line-states`    | see above       | Mode line text for each state. |
 | `codec-queue-retry-interval`| `1`             | Seconds between checks of a busy agent while utterances are queued. |
 | `codec-after-send-functions`| `nil`           | Called with the buffer and transcript after each voice prompt. |

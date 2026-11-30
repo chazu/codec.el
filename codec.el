@@ -206,6 +206,12 @@ queued.  Keep words such as \"cancel\" out of this list, because
   "Seconds to wait for the listener to quit before it is killed."
   :type 'number)
 
+(defcustom codec-queue-retry-interval 1
+  "Seconds between checks of a busy agent while utterances are queued.
+codec also sends the queue when the agent's turn completes, but a
+failed turn can end without that event."
+  :type 'number)
+
 (defcustom codec-after-send-functions nil
   "Functions called after a voice prompt is sent.
 Each is called with the agent-shell buffer and the transcript, without
@@ -232,6 +238,8 @@ the preamble."
   "The agent-shell event subscriptions, as (BUFFER . TOKEN) pairs.")
 (defvar codec--queue nil
   "Transcripts that wait for the target agent to finish its turn.")
+(defvar codec--flush-timer nil
+  "The timer that tries again to send the queue while the agent is busy.")
 
 ;;;; Mode
 
@@ -310,8 +318,8 @@ One of the symbols off, starting, listening, muted, speaking or error."
   (codec--drop-voice-turn)
   (codec--unsubscribe)
   (codec--stop-process)
+  (codec--clear-queue)
   (setq codec--target nil
-        codec--queue nil
         codec--ready nil
         codec--device nil
         codec--muted nil
@@ -447,8 +455,8 @@ BUFFER nil means no target."
     (codec--unsubscribe)
     (setq codec--target nil)
     (when codec--queue
-      (codec--log "discarded %d queued utterance(s)" (length codec--queue))
-      (setq codec--queue nil))
+      (codec--log "discarded %d queued utterance(s)" (length codec--queue)))
+    (codec--clear-queue)
     (codec--mute-for-target
      "codec: the target agent-shell is gone; muted until `codec-set-target'")))
 
@@ -509,7 +517,7 @@ The phrase must start at a word boundary."
      (codec--muted
       (codec--log "dropped while muted: %s" text))
      ((codec--cancel-phrase-p text)
-      (setq codec--queue nil)
+      (codec--clear-queue)
       (message "codec: discarded"))
      ((codec--trailing-cancel-p text)
       (codec--log "discarded: %s" text)
@@ -526,17 +534,48 @@ The phrase must start at a word boundary."
         (message "codec: agent busy; queued %d utterance(s)"
                  (length codec--queue)))))))
 
-(defun codec--flush ()
+(defun codec--clear-queue ()
+  "Discard the queued transcripts and stop trying to send them."
+  (setq codec--queue nil)
+  (codec--cancel-flush-timer))
+
+(defun codec--cancel-flush-timer ()
+  "Stop trying again to send the queue."
+  (when codec--flush-timer
+    (cancel-timer codec--flush-timer)
+    (setq codec--flush-timer nil)))
+
+(defun codec--flush-retry ()
+  "Try again to send the queue, or stop trying if `codec-mode' is off."
+  (if codec-mode
+      (codec--flush t)
+    (codec--clear-queue)))
+
+(defun codec--flush (&optional retry)
   "Send the queued transcripts to the target if it is not busy.
-They go as one voice prompt."
+They go as one voice prompt.  While the target is busy, try again
+every `codec-queue-retry-interval' seconds.  RETRY non-nil means this
+is such a try, which does not log the deferral again."
   (cond
-   ((null codec--queue))
-   ((not (codec--target-live-p)) (codec--check-target))
-   ((codec--busy-p codec--target))
+   ((null codec--queue) (codec--cancel-flush-timer))
+   ((not (codec--target-live-p))
+    (codec--cancel-flush-timer)
+    (codec--check-target))
+   ((codec--busy-p codec--target)
+    (unless retry
+      (codec--log "agent busy; deferred %d queued utterance(s)"
+                  (length codec--queue)))
+    (unless codec--flush-timer
+      (setq codec--flush-timer
+            (run-at-time codec-queue-retry-interval codec-queue-retry-interval
+                         #'codec--flush-retry))))
    (t
+    (codec--cancel-flush-timer)
     (let ((transcript (string-join codec--queue "\n\n"))
+          (count (length codec--queue))
           (buffer codec--target))
       (setq codec--queue nil)
+      (codec--log "sent %d utterance(s) to %s" count (buffer-name buffer))
       (with-current-buffer buffer
         (let ((agent-shell-prefer-viewport-interaction nil))
           (agent-shell-insert :text (codec-wrap-transcript transcript)
@@ -625,9 +664,11 @@ turn, which then says `codec-no-summary-text'."
 (defun codec--turn-complete (buffer data)
   "Speak the reply in BUFFER if it was a voice turn, then send the queue.
 DATA is the data of agent-shell's turn-complete event."
-  (when codec-mode
-    (codec--finish-voice-turn buffer data))
-  (codec--flush))
+  ;; An error in the speech must not leave the queue behind.
+  (unwind-protect
+      (when codec-mode
+        (codec--finish-voice-turn buffer data))
+    (codec--flush)))
 
 (defun codec--finish-voice-turn (buffer data)
   "Speak the summary of the voice turn in BUFFER and mark it in BUFFER.

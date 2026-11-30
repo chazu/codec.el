@@ -50,7 +50,15 @@
 
 (defun codec-test--sent-texts ()
   "Return the texts sent to agent-shell, oldest first."
-  (mapcar (lambda (call) (plist-get call :text)) (reverse codec-test--sent)))
+  (mapcar (lambda (call) (plist-get call :text))
+          (seq-filter (lambda (call) (plist-get call :submit))
+                      (reverse codec-test--sent))))
+
+(defun codec-test--held-inserts ()
+  "Return the texts put in the prompt without sending, oldest first."
+  (mapcar (lambda (call) (plist-get call :text))
+          (seq-remove (lambda (call) (plist-get call :submit))
+                      (reverse codec-test--sent))))
 
 (defmacro codec-test--with-env (&rest body)
   "Run BODY with stubs, the fake listener, and a clean `codec-mode'."
@@ -65,6 +73,7 @@
          (codec-listener-directory codec-test--directory)
          (codec-shutdown-timeout 3)
          (codec-queue-retry-interval 0.05)
+         (codec-hold-phrases '("hold please"))
          (codec-after-send-functions nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
@@ -84,7 +93,20 @@
      (ignore counter)
      (setenv "CODEC_FAKE_TTS_LOG" codec-test--tts-log)
      (cl-letf (((symbol-function 'agent-shell-insert)
-                (lambda (&rest args) (push args codec-test--sent)))
+                (cl-function
+                 (lambda (&rest args &key text submit shell-buffer
+                                &allow-other-keys)
+                   (push args codec-test--sent)
+                   ;; Like agent-shell: an unsent insert goes at the end
+                   ;; of the prompt, after a blank line.
+                   (unless submit
+                     (with-current-buffer shell-buffer
+                       (let ((start (point-max)))
+                         (goto-char start)
+                         (insert "\n\n" text)
+                         `((:buffer . ,shell-buffer)
+                           (:start . ,start)
+                           (:end . ,(point)))))))))
                ((symbol-function 'agent-shell-subscribe-to)
                 (cl-function
                  (lambda (&key shell-buffer event on-event)
@@ -526,6 +548,241 @@
       (codec--handle-utterance "hello")
       (should-not codec-test--sent)
       (should (eq (codec-state) 'muted)))))
+
+;;;; Hold
+
+(ert-deftest codec-test-hold-phrase-matching ()
+  (let ((codec-hold-phrases '("hold please")))
+    (should (equal (codec--strip-hold "Fix the login bug, hold please.")
+                   "Fix the login bug"))
+    (should (equal (codec--strip-hold "Fix it. HOLD, please!") "Fix it."))
+    (should (equal (codec--strip-hold "Hold please.") ""))
+    (should-not (codec--hold-start "what does hold please do"))
+    (should-not (codec--hold-start "behold please"))
+    (should-not (codec--hold-start "hold pleases"))))
+
+(ert-deftest codec-test-trailing-hold-inserts-without-sending ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "Fix the login bug, hold please.")
+      (should-not (codec-test--sent-texts))
+      (let ((call (car codec-test--sent)))
+        (should (equal (plist-get call :text) "Fix the login bug"))
+        (should-not (plist-get call :submit))
+        (should (eq (plist-get call :no-focus) t))
+        (should (eq (plist-get call :shell-buffer) shell)))
+      (should (equal (with-current-buffer shell (buffer-string))
+                     "\n\nFix the login bug"))
+      (should (eq (codec-state) 'held))
+      (should (equal (substring-no-properties (codec--mode-line))
+                     " Codec:held"))
+      (should (equal (car codec-test--messages)
+                     "codec: held — keep talking; I send when you stop")))))
+
+(ert-deftest codec-test-whole-hold-inserts-queue ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (setq codec-test--busy t)
+      (codec--handle-utterance "first")
+      (codec--handle-utterance "second")
+      (setq codec-test--busy nil)
+      (codec--handle-utterance "Hold please.")
+      (should-not codec--queue)
+      (should-not codec--flush-timer)
+      (should-not (codec-test--sent-texts))
+      (should (equal (codec-test--held-inserts) '("first\n\nsecond")))
+      (should (eq (codec-state) 'held)))))
+
+(ert-deftest codec-test-hold-phrase-in-middle-is-text ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "what does hold please do")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "what does hold please do"))))
+      (should-not (codec-test--held-inserts))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-held-text-sent-with-next-utterance ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*"))
+          (hooked nil))
+      (add-hook 'codec-after-send-functions
+                (lambda (buffer text) (push (list buffer text) hooked)))
+      (codec-test--start shell)
+      (codec--handle-utterance "Fix the login bug, hold please.")
+      (codec--handle-utterance "and add a test.")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript
+                            "Fix the login bug\n\nand add a test."))))
+      (should (equal (plist-get (car codec-test--sent) :submit) t))
+      ;; The held text left the prompt; it went with the send.
+      (should (equal (with-current-buffer shell (buffer-string)) ""))
+      (should (equal hooked
+                     (list (list shell "Fix the login bug\n\nand add a test."))))
+      (should (eq (plist-get codec--voice-turn :buffer) shell))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-hold-twice-then-send ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "first hold please")
+      (codec--handle-utterance "second, hold please")
+      (should (eq (codec-state) 'held))
+      (should-not (codec-test--sent-texts))
+      (should (equal (codec-test--held-inserts) '("first" "second")))
+      (codec--handle-utterance "third")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript
+                            "first\n\nsecond\n\nthird"))))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-cancel-while-held ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "Delete the build, hold please.")
+      (codec--handle-utterance "that too, never mind")
+      (should (eq (codec-state) 'held))
+      (should (equal (car codec-test--messages)
+                     "codec: discarded (still held)"))
+      (codec--handle-utterance "Scratch that.")
+      (should (equal (car codec-test--messages) "codec: discarded"))
+      (should (equal (with-current-buffer shell (buffer-string)) ""))
+      (should (eq (codec-state) 'listening))
+      (codec--handle-utterance "Run the tests.")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "Run the tests.")))))))
+
+(ert-deftest codec-test-held-send-while-busy-queues ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "first, hold please")
+      (setq codec-test--busy t)
+      (codec--handle-utterance "second")
+      (should-not (codec-test--sent-texts))
+      (should (equal codec--queue '("first\n\nsecond")))
+      (should codec--flush-timer)
+      (should (equal (with-current-buffer shell (buffer-string)) ""))
+      (should (eq (codec-state) 'listening))
+      (setq codec-test--busy nil)
+      (should (codec-test--wait-for (lambda () (codec-test--sent-texts))))
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "first\n\nsecond")))))))
+
+(ert-deftest codec-test-hold-while-busy-waits-for-turn ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (setq codec-test--busy t)
+      (codec--handle-utterance "first, hold please")
+      (should (eq (codec-state) 'held))
+      (should-not codec-test--sent)
+      ;; The prompt gets the text when the turn completes.
+      (setq codec-test--busy nil)
+      (codec-test--fire shell 'turn-complete '((:stop-reason . "end_turn")))
+      (should (codec-test--wait-for (lambda () (codec-test--held-inserts))))
+      (should (equal (codec-test--held-inserts) '("first")))
+      (codec--handle-utterance "second")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "first\n\nsecond")))))))
+
+(defun codec-test--prompt (shell)
+  "Give SHELL a prompt and a process whose mark is at its end."
+  (with-current-buffer shell
+    (insert "agent> ")
+    (let ((process (make-pipe-process :name "codec-test-shell" :buffer shell
+                                      :noquery t)))
+      (set-marker (process-mark process) (point-max))
+      process)))
+
+(ert-deftest codec-test-held-cancel-keeps-typed-text ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--prompt shell)
+      (codec-test--start shell)
+      (with-current-buffer shell (insert "typed"))
+      (codec--handle-utterance "spoken, hold please")
+      (with-current-buffer shell (goto-char (point-max)) (insert " more"))
+      (should (equal (with-current-buffer shell (buffer-string))
+                     "agent> typed\n\nspoken more"))
+      (codec--handle-utterance "Scratch that.")
+      (should (equal (with-current-buffer shell (buffer-string))
+                     "agent> typed more"))
+      (should (eq (codec-state) 'listening))
+      (should-not (codec-test--sent-texts)))))
+
+(ert-deftest codec-test-held-cancel-keeps-edited-text ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--prompt shell)
+      (codec-test--start shell)
+      (codec--handle-utterance "spoken words, hold please")
+      ;; An edit inside codec's text makes it the user's.
+      (with-current-buffer shell
+        (goto-char (point-min))
+        (search-forward "spoken")
+        (insert " typed"))
+      (codec--handle-utterance "Scratch that.")
+      (should (equal (with-current-buffer shell (buffer-string))
+                     "agent> \n\nspoken typed words"))
+      (should (string-match-p "edited" (car codec-test--messages)))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-held-send-includes-typed-text ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--prompt shell)
+      (codec-test--start shell)
+      (with-current-buffer shell (insert "typed"))
+      (codec--handle-utterance "spoken, hold please")
+      (codec--handle-utterance "last")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript
+                            "typed\n\nspoken\n\nlast"))))
+      (should (equal (with-current-buffer shell (buffer-string)) "agent> ")))))
+
+(ert-deftest codec-test-mute-releases-hold ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "spoken, hold please")
+      (codec-mute)
+      (should-not codec--held)
+      (should (eq (codec-state) 'muted))
+      (should (equal (with-current-buffer shell (buffer-string)) "\n\nspoken"))
+      (should (string-match-p "muted: left the held text in the prompt"
+                              (with-current-buffer codec-log-buffer
+                                (buffer-string))))
+      (codec-unmute)
+      (codec--handle-utterance "next")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "next"))))
+      ;; Mode off also leaves the text.
+      (codec--handle-utterance "again, hold please")
+      (codec-mode -1)
+      (should-not codec--held)
+      (should (string-match-p "again" (with-current-buffer shell
+                                        (buffer-string)))))))
+
+(ert-deftest codec-test-target-change-releases-hold ()
+  (codec-test--with-env
+    (let ((a (codec-test--shell "*agent-shell a*"))
+          (b (codec-test--shell "*agent-shell b*")))
+      (codec-test--start a)
+      (codec--handle-utterance "spoken, hold please")
+      (codec-set-target b)
+      (should-not codec--held)
+      (should (equal (with-current-buffer a (buffer-string)) "\n\nspoken"))
+      (codec--handle-utterance "next")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "next"))))
+      (should (eq (plist-get (car codec-test--sent) :shell-buffer) b)))))
+
 
 ;;;; Mode line and lifecycle
 

@@ -192,11 +192,22 @@ queued.  Keep words such as \"cancel\" out of this list, because
 \"how do I cancel\" is a real prompt."
   :type '(repeat string))
 
+(defcustom codec-hold-phrases '("hold please")
+  "Phrases that put what you said in the prompt without sending it.
+An utterance that is one of these phrases, or ends with one as whole
+words, ignoring case and punctuation, is held: codec puts it and the
+queued utterances in the target's prompt, and sends nothing.  The
+next utterance that does not end with a hold phrase is added, and
+the whole prompt goes as one voice prompt.  A cancel phrase discards
+the held text.  In the middle of an utterance, the phrase is text."
+  :type '(repeat string))
+
 (defcustom codec-mode-line-states
   '((off . "")
     (starting . " Codec:…")
     (listening . " Codec:on")
     (muted . " Codec:muted")
+    (held . " Codec:held")
     (speaking . " Codec:speaking")
     (error . " Codec:err"))
   "Mode line text for each state of `codec-mode'."
@@ -240,6 +251,15 @@ the preamble."
   "Transcripts that wait for the target agent to finish its turn.")
 (defvar codec--flush-timer nil
   "The timer that tries again to send the queue while the agent is busy.")
+(defvar codec--held nil
+  "Non-nil while codec holds a prompt; see `codec-hold-phrases'.")
+(defvar codec--held-ranges nil
+  "The text that codec put in the target's prompt while held, oldest first.
+Each element is (START END TEXT): markers around the text, and the text
+as codec inserted it.")
+(defvar codec--held-pending nil
+  "Held transcripts that are not in the prompt yet, oldest first.
+codec cannot insert text while the agent is busy.")
 
 ;;;; Mode
 
@@ -255,7 +275,8 @@ current, or else the one selected most recently; change it with
 and go out when the turn completes.  Say a phrase in
 `codec-cancel-phrases' to discard them.  End an utterance with a
 phrase in `codec-cancel-trailing-phrases' to discard only that
-utterance.
+utterance.  End an utterance with a phrase in `codec-hold-phrases' to
+put it in the prompt without sending; the next utterance sends it.
 
 When the agent replies to a voice prompt, codec speaks the summary
 in the reply with `codec-tts-backend', and mutes the listener while
@@ -276,12 +297,14 @@ For a foot pedal that sends S-<f12>:
 
 (defun codec-state ()
   "Return the state of `codec-mode'.
-One of the symbols off, starting, listening, muted, speaking or error."
+One of the symbols off, starting, listening, muted, held, speaking
+or error."
   (cond ((not codec-mode) 'off)
         (codec--error 'error)
         ((not codec--ready) 'starting)
         ((codec--speaking-p) 'speaking)
         (codec--muted 'muted)
+        (codec--held 'held)
         (t 'listening)))
 
 (defun codec--mode-line ()
@@ -291,6 +314,7 @@ One of the symbols off, starting, listening, muted, speaking or error."
                 'face (pcase state
                         ('error 'error)
                         ('listening 'success)
+                        ('held 'warning)
                         (_ nil))
                 'help-echo (cond (codec--error
                                   (format "codec: %s" codec--error))
@@ -314,6 +338,7 @@ One of the symbols off, starting, listening, muted, speaking or error."
 
 (defun codec--stop ()
   "Stop the listener and the speech, and forget the target and the queue."
+  (codec--release-hold "codec-mode is off")
   (codec--reset-speech)
   (codec--drop-voice-turn)
   (codec--unsubscribe)
@@ -410,6 +435,8 @@ the listener works offline."
 (defun codec--set-target (buffer)
   "Make BUFFER the target and subscribe to its events.
 BUFFER nil means no target."
+  (unless (eq buffer codec--target)
+    (codec--release-hold "the target changed"))
   (codec--unsubscribe)
   (codec--drop-voice-turn)
   (setq codec--target buffer)
@@ -518,15 +545,22 @@ The phrase must start at a word boundary."
       (codec--log "dropped while muted: %s" text))
      ((codec--cancel-phrase-p text)
       (codec--clear-queue)
-      (message "codec: discarded"))
+      (if (and codec--held (not (codec--cancel-held)))
+          (message "codec: discarded; your edited text stays in the prompt")
+        (message "codec: discarded")))
      ((codec--trailing-cancel-p text)
       (codec--log "discarded: %s" text)
-      (if codec--queue
-          (message "codec: discarded (%d still queued)" (length codec--queue))
-        (message "codec: discarded")))
+      (cond (codec--held (message "codec: discarded (still held)"))
+            (codec--queue
+             (message "codec: discarded (%d still queued)" (length codec--queue)))
+            (t (message "codec: discarded"))))
      ((not (codec--target-live-p))
       (codec--log "dropped, no target: %s" text)
       (codec--check-target))
+     ((codec--hold-start text)
+      (codec--hold (codec--strip-hold text)))
+     (codec--held
+      (codec--send-held text))
      (t
       (setq codec--queue (append codec--queue (list text)))
       (codec--flush)
@@ -582,6 +616,174 @@ is such a try, which does not log the deferral again."
                               :submit t :no-focus t :shell-buffer buffer)))
       (codec--begin-voice-turn buffer)
       (run-hook-with-args 'codec-after-send-functions buffer transcript)))))
+
+;;;; Hold
+
+(defun codec--hold-start (text)
+  "Return where a phrase in `codec-hold-phrases' that ends TEXT starts.
+The phrase must start at a word boundary.  Return nil if there is
+none."
+  (let ((case-fold-search t)
+        (sep "[^[:alnum:]']+"))
+    (seq-some
+     (lambda (phrase)
+       (let ((words (split-string (codec--normalize phrase) " " t)))
+         (when (and words
+                    (string-match
+                     (concat "\\(?:\\`\\|[^[:alnum:]']\\)\\("
+                             (mapconcat #'regexp-quote words sep)
+                             "\\)[^[:alnum:]']*\\'")
+                     text))
+           (match-beginning 1))))
+     codec-hold-phrases)))
+
+(defun codec--strip-hold (text)
+  "Return TEXT without the hold phrase at its end, or \"\" if nothing is left."
+  (string-trim-right (substring text 0 (codec--hold-start text))
+                     "[[:space:],;:-]+"))
+
+(defun codec--hold (text)
+  "Hold TEXT and the queued transcripts in the target's prompt.
+TEXT can be empty.  Send nothing."
+  (let ((texts (append codec--queue
+                       (and (not (string-empty-p text)) (list text)))))
+    (codec--clear-queue)
+    (setq codec--held t
+          codec--held-pending (append codec--held-pending texts))
+    (codec--log "held: %s" text)
+    (codec--held-sync)
+    (message "codec: held — keep talking; I send when you stop")
+    (force-mode-line-update t)))
+
+(defun codec--held-sync ()
+  "Put the held transcripts that wait in the target's prompt, unsent.
+Do nothing while the target is busy."
+  (when (and codec--held codec--held-pending (codec--target-live-p)
+             (not (codec--busy-p codec--target)))
+    (let ((text (string-join codec--held-pending "\n\n"))
+          (buffer codec--target))
+      (condition-case err
+          (let ((result (with-current-buffer buffer
+                          (let ((agent-shell-prefer-viewport-interaction nil))
+                            (agent-shell-insert :text text :submit nil
+                                                :no-focus t
+                                                :shell-buffer buffer)))))
+            (setq codec--held-pending nil)
+            (let ((start (and (listp result) (alist-get :start result)))
+                  (end (and (listp result) (alist-get :end result))))
+              (if (and (integer-or-marker-p start) (integer-or-marker-p end)
+                       (eq (alist-get :buffer result) buffer))
+                  (with-current-buffer buffer
+                    (let ((start (copy-marker start t))
+                          (end (copy-marker end)))
+                      (setq codec--held-ranges
+                            (append codec--held-ranges
+                                    (list (list start end
+                                                (buffer-substring-no-properties
+                                                 start end)))))))
+                (codec--log "cannot track the held text in %s"
+                            (buffer-name buffer)))))
+        (error
+         (codec--log "cannot put the held text in the prompt: %s"
+                     (error-message-string err)))))))
+
+(defun codec--prompt-input-start (buffer)
+  "Return where the prompt input of the agent-shell BUFFER starts.
+That is the process mark, as for `comint-send-input'.  Without a
+process, it is the start of the first held text, or the end of BUFFER."
+  (with-current-buffer buffer
+    (let ((process (get-buffer-process buffer)))
+      (min (point-max)
+           (cond (process (marker-position (process-mark process)))
+                 ((seq-some (lambda (range)
+                              (and (eq (marker-buffer (car range)) buffer)
+                                   (marker-position (car range))))
+                            codec--held-ranges))
+                 (t (point-max)))))))
+
+(defun codec--remove-held-ranges ()
+  "Delete the held text that codec put in the prompt, and forget it.
+Delete a range only if it is still in the prompt input and has the
+text codec inserted, so typed text stays.  Return the transcripts
+deleted, oldest first, and keep the ranges left in `codec--held-ranges'."
+  (let (removed kept)
+    (pcase-dolist ((and range `(,start ,end ,text)) codec--held-ranges)
+      (let ((buffer (marker-buffer start)))
+        (if (and (buffer-live-p buffer) (eq buffer (marker-buffer end))
+                 (>= start (codec--prompt-input-start buffer))
+                 (equal (with-current-buffer buffer
+                          (buffer-substring-no-properties start end))
+                        text))
+            (progn
+              (with-current-buffer buffer
+                (let ((inhibit-read-only t))
+                  (delete-region start end)))
+              (set-marker start nil)
+              (set-marker end nil)
+              (push (string-trim text) removed))
+          (push range kept))))
+    (setq codec--held-ranges (nreverse kept))
+    (nreverse removed)))
+
+(defun codec--forget-held ()
+  "Leave the held state, and forget the held text but leave it in place."
+  (pcase-dolist (`(,start ,end . ,_) codec--held-ranges)
+    (set-marker start nil)
+    (set-marker end nil))
+  (setq codec--held nil
+        codec--held-ranges nil
+        codec--held-pending nil)
+  (force-mode-line-update t))
+
+(defun codec--cancel-held ()
+  "Discard the held text and leave the held state.
+Return nil if some held text stays in the prompt because it was
+edited."
+  (codec--remove-held-ranges)
+  (let ((left (length codec--held-ranges)))
+    (when (> left 0)
+      (codec--log "cancel: left %d edited held part(s) in the prompt" left))
+    (codec--forget-held)
+    (zerop left)))
+
+(defun codec--release-hold (reason)
+  "Leave the held state for REASON, and keep the held text in the prompt."
+  (when codec--held
+    (codec--log "%s: left the held text in the prompt, not sent" reason)
+    (when codec--held-pending
+      (codec--log "%s: dropped held text not yet in the prompt: %s" reason
+                  (string-join codec--held-pending " / ")))
+    (codec--forget-held)))
+
+(defun codec--send-held (text)
+  "Send the held prompt with TEXT added, as one voice prompt.
+The prompt input goes as it is, with typed text.  While the target is
+busy, the held text goes to the queue instead."
+  (let* ((buffer codec--target)
+         (busy (codec--busy-p buffer))
+         (parts
+          (if busy
+              ;; The prompt cannot change now; take codec's own text.
+              (append (codec--remove-held-ranges) codec--held-pending)
+            (cons (with-current-buffer buffer
+                    (let ((start (codec--prompt-input-start buffer))
+                          (inhibit-read-only t))
+                      (prog1 (string-trim (buffer-substring-no-properties
+                                           start (point-max)))
+                        (delete-region start (point-max)))))
+                  codec--held-pending)))
+         (transcript (string-join (seq-remove #'string-empty-p
+                                              (append parts (list text)))
+                                  "\n\n")))
+    (when (and busy codec--held-ranges)
+      (codec--log "left %d edited held part(s) in the prompt"
+                  (length codec--held-ranges)))
+    (codec--forget-held)
+    (setq codec--queue (append codec--queue (list transcript)))
+    (codec--flush)
+    (when codec--queue
+      (message "codec: agent busy; queued %d utterance(s)"
+               (length codec--queue)))))
 
 ;;;; Spoken replies
 
@@ -668,7 +870,8 @@ DATA is the data of agent-shell's turn-complete event."
   (unwind-protect
       (when codec-mode
         (codec--finish-voice-turn buffer data))
-    (codec--flush)))
+    (codec--flush)
+    (codec--held-sync)))
 
 (defun codec--finish-voice-turn (buffer data)
   "Speak the summary of the voice turn in BUFFER and mark it in BUFFER.
@@ -1079,6 +1282,8 @@ After Piper, play its file; after the last step, unmute the listener."
 (defun codec--set-muted (flag)
   "Mute the listener if FLAG is non-nil, else unmute it.
 The listener stays muted while codec speaks."
+  (when flag
+    (codec--release-hold "muted"))
   (setq codec--muted flag)
   (codec--send (if (or flag codec--speech-muted) "mute" "unmute"))
   (force-mode-line-update t))

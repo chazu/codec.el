@@ -36,7 +36,9 @@ speaker ◄─ say or Piper ◄─ <spoken> summary ◄─────┘
    `--no-default-drop-phrases` to `codec-listener-extra-args`.
 4. codec adds `codec-voice-preamble` to the transcript and submits it
    in the target agent-shell buffer. If the agent is in a turn, codec
-   queues the utterance and sends it when the turn completes.
+   queues the utterance and sends it when the turn completes. If the
+   turn ends with no completion event, such as after an error, codec
+   finds the idle agent within `codec-queue-retry-interval` seconds.
 5. The preamble asks the agent to begin its reply with a summary
    between `<spoken>` and `</spoken>`. When the summary has streamed
    in, codec speaks it and mutes the listener while it speaks. The
@@ -205,6 +207,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-cancel-phrases`      | `("scratch that" "cancel")` | Whole utterances that discard the queue. |
 | `codec-cancel-trailing-phrases` | `("scratch that" "never mind")` | Phrases that discard the utterance they end. |
 | `codec-mode-line-states`    | see above       | Mode line text for each state. |
+| `codec-queue-retry-interval`| `1`             | Seconds between checks of a busy agent while utterances are queued. |
 | `codec-after-send-functions`| `nil`           | Called with the buffer and transcript after each voice prompt. |
 | `codec-tts-backend`         | `say`           | `say`, `piper`, or `nil` to speak nothing. |
 | `codec-say-program`         | `"say"`         | The say program (`/usr/bin/say` on macOS). |

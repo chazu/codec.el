@@ -202,6 +202,25 @@ the whole prompt goes as one voice prompt.  A cancel phrase discards
 the held text.  In the middle of an utterance, the phrase is text."
   :type '(repeat string))
 
+(defcustom codec-send-trigger 'silence
+  "What sends a voice prompt.
+`silence' sends each utterance when you stop talking.  `phrase' holds
+every utterance in the target's prompt, as `codec-hold-phrases' does,
+and sends the prompt only when an utterance ends with a phrase in
+`codec-send-phrases'.  With `silence', such a phrase at the end of an
+utterance sends a held prompt at once.  Use
+`codec-toggle-send-trigger' to change it."
+  :type '(choice (const :tag "When you stop talking" silence)
+                 (const :tag "When you say a send phrase" phrase)))
+
+(defcustom codec-send-phrases '("send it")
+  "Phrases that send the held prompt; see `codec-send-trigger'.
+An utterance that is one of these phrases, or ends with one as whole
+words, ignoring case and punctuation, sends the prompt without the
+phrase.  With `codec-send-trigger' `silence', and no held prompt, the
+phrase is text."
+  :type '(repeat string))
+
 (defcustom codec-mode-line-states
   '((off . "")
     (starting . " Codec:…")
@@ -277,6 +296,8 @@ and go out when the turn completes.  Say a phrase in
 phrase in `codec-cancel-trailing-phrases' to discard only that
 utterance.  End an utterance with a phrase in `codec-hold-phrases' to
 put it in the prompt without sending; the next utterance sends it.
+With `codec-send-trigger' set to `phrase', every utterance goes in the
+prompt, and a phrase in `codec-send-phrases' at the end sends it.
 
 When the agent replies to a voice prompt, codec speaks the summary
 in the reply with `codec-tts-backend', and mutes the listener while
@@ -389,6 +410,17 @@ was gone, unmute it."
     (setq codec--muted-for-target nil)
     (codec--set-muted nil))
   (message "codec: sending to %s" (buffer-name buffer)))
+
+(defun codec-toggle-send-trigger ()
+  "Switch `codec-send-trigger' between `silence' and `phrase'."
+  (interactive)
+  (setq codec-send-trigger
+        (if (eq codec-send-trigger 'phrase) 'silence 'phrase))
+  (force-mode-line-update t)
+  (message "%s" (if (eq codec-send-trigger 'phrase)
+                    (format "codec: send mode is on; say \"%s\" to send"
+                            (or (car codec-send-phrases) "send it"))
+                  "codec: send when you stop talking")))
 
 (defun codec-download-model ()
   "Install the listener's Python packages and download `codec-model'.
@@ -557,8 +589,13 @@ The phrase must start at a word boundary."
      ((not (codec--target-live-p))
       (codec--log "dropped, no target: %s" text)
       (codec--check-target))
+     ((and (codec--send-start text)
+           (or codec--held (eq codec-send-trigger 'phrase)))
+      (codec--send-held (codec--strip-send text)))
      ((codec--hold-start text)
       (codec--hold (codec--strip-hold text)))
+     ((eq codec-send-trigger 'phrase)
+      (codec--hold text))
      (codec--held
       (codec--send-held text))
      (t
@@ -623,6 +660,26 @@ is such a try, which does not log the deferral again."
   "Return where a phrase in `codec-hold-phrases' that ends TEXT starts.
 The phrase must start at a word boundary.  Return nil if there is
 none."
+  (codec--phrase-start text codec-hold-phrases))
+
+(defun codec--strip-hold (text)
+  "Return TEXT without the hold phrase at its end, or \"\" if nothing is left."
+  (codec--strip-phrase text (codec--hold-start text)))
+
+(defun codec--send-start (text)
+  "Return where a phrase in `codec-send-phrases' that ends TEXT starts.
+The phrase must start at a word boundary.  Return nil if there is
+none."
+  (codec--phrase-start text codec-send-phrases))
+
+(defun codec--strip-send (text)
+  "Return TEXT without the send phrase at its end, or \"\" if nothing is left."
+  (codec--strip-phrase text (codec--send-start text)))
+
+(defun codec--phrase-start (text phrases)
+  "Return where a phrase in PHRASES that ends TEXT starts, or nil.
+The phrase must start at a word boundary.  Case and punctuation do
+not matter."
   (let ((case-fold-search t)
         (sep "[^[:alnum:]']+"))
     (seq-some
@@ -635,24 +692,31 @@ none."
                              "\\)[^[:alnum:]']*\\'")
                      text))
            (match-beginning 1))))
-     codec-hold-phrases)))
+     phrases)))
 
-(defun codec--strip-hold (text)
-  "Return TEXT without the hold phrase at its end, or \"\" if nothing is left."
-  (string-trim-right (substring text 0 (codec--hold-start text))
-                     "[[:space:],;:-]+"))
+(defun codec--strip-phrase (text start)
+  "Return TEXT up to START, without the separators before it.
+Return \"\" if nothing is left."
+  (string-trim-right (substring text 0 start) "[[:space:],;:-]+"))
 
 (defun codec--hold (text)
-  "Hold TEXT and the queued transcripts in the target's prompt.
-TEXT can be empty.  Send nothing."
-  (let ((texts (append codec--queue
-                       (and (not (string-empty-p text)) (list text)))))
-    (codec--clear-queue)
+  "Hold TEXT in the target's prompt, and send nothing.
+TEXT can be empty.  With `codec-send-trigger' `silence', the queued
+transcripts are held too; with `phrase', they were sent with a send
+phrase, so they stay queued."
+  (let* ((phrase (eq codec-send-trigger 'phrase))
+         (texts (append (and (not phrase) codec--queue)
+                        (and (not (string-empty-p text)) (list text)))))
+    (unless phrase
+      (codec--clear-queue))
     (setq codec--held t
           codec--held-pending (append codec--held-pending texts))
     (codec--log "held: %s" text)
     (codec--held-sync)
-    (message "codec: held — keep talking; I send when you stop")
+    (message "%s" (if phrase
+                      (format "codec: held — say \"%s\" to send"
+                              (or (car codec-send-phrases) "send it"))
+                    "codec: held — keep talking; I send when you stop"))
     (force-mode-line-update t)))
 
 (defun codec--held-sync ()
@@ -779,11 +843,13 @@ busy, the held text goes to the queue instead."
       (codec--log "left %d edited held part(s) in the prompt"
                   (length codec--held-ranges)))
     (codec--forget-held)
-    (setq codec--queue (append codec--queue (list transcript)))
-    (codec--flush)
-    (when codec--queue
-      (message "codec: agent busy; queued %d utterance(s)"
-               (length codec--queue)))))
+    (if (string-empty-p transcript)
+        (message "codec: nothing to send")
+      (setq codec--queue (append codec--queue (list transcript)))
+      (codec--flush)
+      (when codec--queue
+        (message "codec: agent busy; queued %d utterance(s)"
+                 (length codec--queue))))))
 
 ;;;; Spoken replies
 

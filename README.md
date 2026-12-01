@@ -66,10 +66,12 @@ speaker ◄─ say or Piper ◄─ <spoken> summary ◄─────┘
   :straight (codec :type git :host github :repo "chazu/codec.el")
   :after agent-shell
   :commands (codec-mode codec-pedal codec-stop-speaking codec-set-target
-             codec-mute codec-unmute)
+             codec-mute codec-unmute codec-indicator-mode)
   :init
   ;; A USB foot pedal that sends S-<f12>:
-  (keymap-global-set "S-<f12>" #'codec-pedal))
+  (keymap-global-set "S-<f12>" #'codec-pedal)
+  ;; Show in the mode line at all times whether codec listens:
+  (codec-indicator-mode 1))
 ```
 
 straight links only the `.el` files into its build directory. codec
@@ -217,6 +219,42 @@ talking. Set `codec-send-trigger` to `phrase`, or run
 | `Codec:speaking` | speaking a summary; the listener is muted |
 | `Codec:err`   | the listener stopped; see `*codec-listener-log*` |
 
+The `Codec:` lighter is not shown when `codec-mode` is off, and some
+mode lines, such as doom-modeline with `doom-modeline-minor-modes` set
+to `nil`, do not show minor mode lighters.
+
+**Indicator.** For an indicator that is always shown, add this to your
+init file:
+
+```elisp
+(codec-indicator-mode 1)
+```
+
+`codec-indicator-mode` is autoloaded, so you can turn it on before
+codec loads. It puts one entry in `global-mode-string`. The default
+mode line shows it, and doom-modeline shows it in its misc-info segment.
+The indicator shows the state of `codec-mode`, also when the mode is
+off or was never started. Click it with mouse-1 to toggle `codec-mode`.
+Move the mouse on it to see the state and the target buffer.
+
+| State       | Icon (`codec-indicator-icons`) | Text (`codec-indicator-text`) | Face |
+|-------------|--------------------------------|-------------------------------|------|
+| `listening` | `nf-md-microphone`             | `mic:ON`    | `success` |
+| `held`      | `nf-md-microphone_plus`        | `mic:held`  | `warning` |
+| `off`       | `nf-md-microphone_off`         | `mic:off`   | `shadow`  |
+| `muted`     | `nf-md-microphone_variant_off` | `mic:muted` | `shadow`  |
+| `speaking`  | `nf-md-volume_high`            | `mic:speak` | `shadow`  |
+| `starting`  | `nf-md-timer_sand`             | `mic:...`   | `shadow`  |
+| `error`     | `nf-md-alert`                  | `mic:ERR`   | `error`   |
+
+codec listens only in `listening` and `held`. In the other states it
+ignores what you say, and the indicator is dim (`shadow`) or red
+(`error`). The icons come from
+[nerd-icons](https://github.com/rainstormstudio/nerd-icons.el), if it
+is installed. codec does not require nerd-icons. Without it, or with
+`codec-indicator-use-icons` set to `nil`, the indicator shows the
+plain text. A name that nerd-icons does not know also gives the text.
+
 The listener's stderr and codec's own log go to `*codec-listener-log*`.
 
 ## Configuration
@@ -257,6 +295,9 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-send-trigger`        | `silence`       | `silence` sends when you stop talking; `phrase` holds each utterance until a send phrase. |
 | `codec-send-phrases`        | `("send it")`   | Phrases that send the held prompt. |
 | `codec-mode-line-states`    | see above       | Mode line text for each state. |
+| `codec-indicator-icons`     | see above       | nerd-icons name for each state of `codec-indicator-mode`. |
+| `codec-indicator-text`      | see above       | Text for each state, without nerd-icons. |
+| `codec-indicator-use-icons` | `t`             | `nil` shows the text, also with nerd-icons. |
 | `codec-queue-retry-interval`| `1`             | Seconds between checks of a busy agent while utterances are queued. |
 | `codec-after-send-functions`| `nil`           | Called with the buffer and transcript after each voice prompt. |
 | `codec-tts-backend`         | `say`           | `say`, `piper`, or `nil` to speak nothing. |

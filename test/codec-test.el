@@ -1563,5 +1563,206 @@ STOP-REASON defaults to \"end_turn\"."
     (should (file-exists-p (expand-file-name "codec_listener.py"
                                              (codec--listener-directory))))))
 
+;;;; Mode line indicator
+
+(defconst codec-test--states
+  '(off starting listening muted held speaking error)
+  "Every value of `codec-state'.")
+
+(defmacro codec-test--with-state (state &rest body)
+  "Run BODY with `codec-state' stubbed to return STATE."
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'codec-state) (lambda () ,state)))
+     ,@body))
+
+(defmacro codec-test--with-nerd-icons (icons &rest body)
+  "Run BODY as if nerd-icons were loaded with only the ICONS names.
+The stubbed `nerd-icons-mdicon' returns a string with a font family,
+as nerd-icons does, and signals an error for other names."
+  (declare (indent 1) (debug t))
+  `(let ((original-featurep (symbol-function 'featurep)))
+     (cl-letf (((symbol-function 'featurep)
+                (lambda (feature &rest args)
+                  (or (eq feature 'nerd-icons)
+                      (apply original-featurep feature args))))
+               ((symbol-function 'nerd-icons-mdicon)
+                (lambda (name &rest _args)
+                  (unless (member name ,icons)
+                    (error "Unable to find icon with name `%s'" name))
+                  (propertize (concat "<" name ">")
+                              'face '(:family "Symbols Nerd Font Mono")))))
+       ,@body)))
+
+(defun codec-test--indicator-faces (string)
+  "Return the face of the first character of the indicator STRING."
+  (let ((face (get-text-property 1 'face string)))
+    (if (and (consp face) (not (keywordp (car face)))) face (list face))))
+
+(ert-deftest codec-test-indicator-listening-p ()
+  (should (codec-indicator-listening-p 'listening))
+  (should (codec-indicator-listening-p 'held))
+  (dolist (state '(off starting muted speaking error))
+    (should-not (codec-indicator-listening-p state)))
+  (codec-test--with-state 'listening
+    (should (codec-indicator-listening-p)))
+  (codec-test--with-state 'speaking
+    (should-not (codec-indicator-listening-p))))
+
+(ert-deftest codec-test-indicator-text-without-icons ()
+  (let ((codec-indicator-use-icons nil))
+    (dolist (state codec-test--states)
+      (codec-test--with-state state
+        (let ((indicator (codec-indicator)))
+          (should (equal (substring-no-properties indicator)
+                         (concat " " (alist-get state codec-indicator-text))))
+          (should (memq (pcase state
+                          ('listening 'success)
+                          ('held 'warning)
+                          ('error 'error)
+                          (_ 'shadow))
+                        (codec-test--indicator-faces indicator))))))
+    ;; Each state has its own text.
+    (should (= (length (delete-dups
+                        (mapcar (lambda (state)
+                                  (alist-get state codec-indicator-text))
+                                codec-test--states)))
+               (length codec-test--states)))))
+
+(ert-deftest codec-test-indicator-text-when-nerd-icons-absent ()
+  (let ((codec-indicator-use-icons t)
+        (original-featurep (symbol-function 'featurep)))
+    (cl-letf (((symbol-function 'featurep)
+               (lambda (feature &rest args)
+                 (and (not (eq feature 'nerd-icons))
+                      (apply original-featurep feature args)))))
+      (codec-test--with-state 'listening
+        (should (equal (substring-no-properties (codec-indicator)) " mic:ON")))
+      (codec-test--with-state 'off
+        (should (equal (substring-no-properties (codec-indicator))
+                       " mic:off"))))))
+
+(ert-deftest codec-test-indicator-icons ()
+  (let ((codec-indicator-use-icons t))
+    (codec-test--with-nerd-icons (mapcar #'cdr codec-indicator-icons)
+      (dolist (state codec-test--states)
+        (codec-test--with-state state
+          (let* ((indicator (codec-indicator))
+                 (faces (codec-test--indicator-faces indicator)))
+            (should (equal (substring-no-properties indicator)
+                           (format " <%s>"
+                                   (alist-get state codec-indicator-icons))))
+            ;; The icon's font family stays, and the state's face is added.
+            (should (member '(:family "Symbols Nerd Font Mono") faces))
+            (should (memq (if (codec-indicator-listening-p state)
+                              (if (eq state 'held) 'warning 'success)
+                            (if (eq state 'error) 'error 'shadow))
+                          faces))))))
+    ;; An unknown icon name falls back to the text.
+    (codec-test--with-nerd-icons '("nf-md-microphone")
+      (codec-test--with-state 'muted
+        (should (equal (substring-no-properties (codec-indicator))
+                       " mic:muted"))))
+    ;; With icons turned off, nerd-icons is not used.
+    (let ((codec-indicator-use-icons nil))
+      (codec-test--with-nerd-icons (mapcar #'cdr codec-indicator-icons)
+        (codec-test--with-state 'listening
+          (should (equal (substring-no-properties (codec-indicator))
+                         " mic:ON")))))))
+
+(ert-deftest codec-test-indicator-icon-names-exist ()
+  "Each icon in `codec-indicator-icons' exists in the installed nerd-icons."
+  (let ((directory (expand-file-name "straight/build/nerd-icons"
+                                     user-emacs-directory)))
+    (skip-unless (or (featurep 'nerd-icons) (file-directory-p directory)))
+    (let ((load-path (cons directory load-path)))
+      (require 'nerd-icons))
+    (dolist (icon codec-indicator-icons)
+      (should (assoc (cdr icon) (symbol-value 'nerd-icons/mdicon-alist))))))
+
+(ert-deftest codec-test-indicator-help-and-click ()
+  (codec-test--with-env
+    (let ((codec-indicator-use-icons nil)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (let ((indicator (codec-indicator)))
+        (should (eq (lookup-key (get-text-property 1 'local-map indicator)
+                                [mode-line mouse-1])
+                    #'codec-mode))
+        (should (equal (get-text-property 1 'mouse-face indicator)
+                       'mode-line-highlight))
+        (should (string-match-p "off, not listening"
+                                (get-text-property 1 'help-echo indicator)))
+        (should (string-match-p "Target: none"
+                                (get-text-property 1 'help-echo indicator)))
+        (should (string-match-p "turn codec on"
+                                (get-text-property 1 'help-echo indicator))))
+      (codec-test--start shell)
+      (let ((indicator (codec-indicator)))
+        (should (equal (substring-no-properties indicator) " mic:ON"))
+        (should (string-match-p "^codec: listening"
+                                (get-text-property 1 'help-echo indicator)))
+        (should (string-match-p "Target: \\*agent-shell a\\*"
+                                (get-text-property 1 'help-echo indicator)))
+        (should (string-match-p "turn codec off"
+                                (get-text-property 1 'help-echo indicator))))
+      (codec-mute)
+      (should (equal (substring-no-properties (codec-indicator))
+                     " mic:muted")))))
+
+(defun codec-test--render (construct)
+  "Return the text of the mode line CONSTRUCT of strings and :eval forms.
+`format-mode-line' returns an empty string in batch mode."
+  (pcase construct
+    ((pred stringp) construct)
+    (`(:eval ,form) (codec-test--render (eval form t)))
+    ((pred consp) (mapconcat #'codec-test--render construct ""))
+    (_ "")))
+
+(ert-deftest codec-test-indicator-mode-adds-one-entry ()
+  (let ((global-mode-string nil)
+        (codec-indicator-mode nil)
+        (codec-indicator-use-icons nil)
+        (count (lambda ()
+                 (seq-count (lambda (entry)
+                              (equal entry '(:eval (codec-indicator))))
+                            global-mode-string))))
+    (codec-indicator-mode 1)
+    (should codec-indicator-mode)
+    (should (= (funcall count) 1))
+    (codec-indicator-mode 1)
+    (should (= (funcall count) 1))
+    ;; It works with codec-mode never started.
+    (should (equal (codec-test--render global-mode-string) " mic:off"))
+    (codec-indicator-mode -1)
+    (should-not codec-indicator-mode)
+    (should (= (funcall count) 0))
+    ;; Other entries stay, and a string value is kept.
+    (setq global-mode-string '("" "a" (:eval "b")))
+    (codec-indicator-mode 1)
+    (should (equal global-mode-string
+                   '("" "a" (:eval "b") (:eval (codec-indicator)))))
+    (codec-indicator-mode -1)
+    (should (equal global-mode-string '("" "a" (:eval "b"))))
+    (setq global-mode-string "x")
+    (codec-indicator-mode 1)
+    (should (= (funcall count) 1))
+    (should (equal (codec-test--render global-mode-string) "x mic:off"))
+    (codec-indicator-mode -1)
+    (should (= (funcall count) 0))
+    (should (equal (codec-test--render global-mode-string) "x"))))
+
+(ert-deftest codec-test-target-change-updates-mode-line ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*"))
+          (updates 0))
+      (codec-test--start shell)
+      (cl-letf (((symbol-function 'force-mode-line-update)
+                 (lambda (&optional all)
+                   (when all (cl-incf updates)))))
+        (codec--set-target nil)
+        (should (> updates 0))
+        (setq updates 0)
+        (codec--set-target shell)
+        (should (> updates 0))))))
+
 (provide 'codec-test)
 ;;; codec-test.el ends here

@@ -64,6 +64,7 @@
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-unsubscribe "agent-shell")
 (declare-function shell-maker-busy "shell-maker" ())
+(declare-function nerd-icons-mdicon "nerd-icons")
 (defvar agent-shell-prefer-viewport-interaction)
 
 ;;;; Customization
@@ -232,6 +233,37 @@ phrase is text."
   "Mode line text for each state of `codec-mode'."
   :type '(alist :key-type symbol :value-type string))
 
+(defcustom codec-indicator-icons
+  '((off . "nf-md-microphone_off")
+    (starting . "nf-md-timer_sand")
+    (listening . "nf-md-microphone")
+    (muted . "nf-md-microphone_variant_off")
+    (held . "nf-md-microphone_plus")
+    (speaking . "nf-md-volume_high")
+    (error . "nf-md-alert"))
+  "The nerd-icons Material Design icon for each state of `codec-mode'.
+`codec-indicator-mode' shows them when nerd-icons is installed and
+`codec-indicator-use-icons' is non-nil.  A state without an icon, or
+with a name that nerd-icons does not know, gets its text in
+`codec-indicator-text'."
+  :type '(alist :key-type symbol :value-type string))
+
+(defcustom codec-indicator-text
+  '((off . "mic:off")
+    (starting . "mic:...")
+    (listening . "mic:ON")
+    (muted . "mic:muted")
+    (held . "mic:held")
+    (speaking . "mic:speak")
+    (error . "mic:ERR"))
+  "The text of `codec-indicator-mode' for each state, without icons."
+  :type '(alist :key-type symbol :value-type string))
+
+(defcustom codec-indicator-use-icons t
+  "Non-nil means `codec-indicator-mode' shows nerd-icons if it can.
+nil means it always shows `codec-indicator-text'."
+  :type 'boolean)
+
 (defcustom codec-shutdown-timeout 2
   "Seconds to wait for the listener to quit before it is killed."
   :type 'number)
@@ -342,6 +374,117 @@ or error."
                                  (codec--device
                                   (format "codec: %s on %s" state codec--device))
                                  (t (format "codec: %s" state))))))
+
+;;;; Mode line indicator
+
+(defconst codec--indicator-entry '(:eval (codec-indicator))
+  "The entry that `codec-indicator-mode' puts in `global-mode-string'.")
+
+(defvar codec-indicator-map
+  (let ((map (make-sparse-keymap)))
+    (keymap-set map "<mode-line> <mouse-1>" #'codec-mode)
+    (keymap-set map "<header-line> <mouse-1>" #'codec-mode)
+    map)
+  "The keymap of the indicator of `codec-indicator-mode'.")
+
+;;;###autoload
+(define-minor-mode codec-indicator-mode
+  "Show whether codec listens in the mode line, at all times.
+The indicator goes in `global-mode-string', which the default mode
+line and doom-modeline's misc-info segment show.  It shows the state
+of `codec-mode', also when that mode is off: an icon from
+`codec-indicator-icons' if nerd-icons is installed, else the text in
+`codec-indicator-text'.  Click it to toggle `codec-mode'."
+  :global t
+  (if codec-indicator-mode
+      (progn
+        (when codec-indicator-use-icons
+          (require 'nerd-icons nil t))
+        (codec--indicator-add))
+    (codec--indicator-remove))
+  (force-mode-line-update t))
+
+(defun codec--indicator-add ()
+  "Add the indicator to `global-mode-string', unless it is there."
+  (let ((entry codec--indicator-entry))
+    (cond ((null global-mode-string)
+           (setq global-mode-string (list "" entry)))
+          ((and (consp global-mode-string)
+                (not (symbolp (car global-mode-string)))
+                (not (integerp (car global-mode-string))))
+           (unless (member entry global-mode-string)
+             (setq global-mode-string
+                   (append global-mode-string (list entry)))))
+          ;; A string, a symbol or a construct such as (:eval ...).
+          (t (setq global-mode-string
+                   (list "" global-mode-string entry))))))
+
+(defun codec--indicator-remove ()
+  "Remove the indicator from `global-mode-string'."
+  (when (consp global-mode-string)
+    (setq global-mode-string
+          (remove codec--indicator-entry global-mode-string))))
+
+(defun codec-indicator-listening-p (&optional state)
+  "Return non-nil if the listener acts on speech in STATE.
+STATE is a value of `codec-state', and defaults to the current one.
+Only listening and held are on; in the other states codec ignores
+what you say."
+  (and (memq (or state (codec-state)) '(listening held)) t))
+
+(defun codec--indicator-face (state)
+  "Return the face of the indicator in STATE."
+  (pcase state
+    ('listening 'success)
+    ('held 'warning)
+    ('error 'error)
+    (_ 'shadow)))
+
+(defun codec--indicator-icon (state)
+  "Return the nerd-icons icon for STATE, or nil if there is none."
+  (when (and codec-indicator-use-icons
+             (featurep 'nerd-icons)
+             (fboundp 'nerd-icons-mdicon))
+    (let* ((name (alist-get state codec-indicator-icons))
+           (icon (and name (ignore-errors (nerd-icons-mdicon name)))))
+      (and (stringp icon) (not (string-empty-p icon)) icon))))
+
+(defun codec--indicator-help (state)
+  "Return the help text of the indicator in STATE."
+  (format "codec: %s\nTarget: %s\nmouse-1: turn codec %s"
+          (pcase state
+            ('listening (if codec--device
+                            (format "listening on %s" codec--device)
+                          "listening"))
+            ('held "listening, the prompt is held")
+            ('muted "muted, not listening")
+            ('speaking "speaking, the listener is muted")
+            ('starting "starting, not listening yet")
+            ('error (format "error, not listening: %s" codec--error))
+            (_ "off, not listening"))
+          (if (buffer-live-p codec--target)
+              (buffer-name codec--target)
+            "none")
+          (if codec-mode "off" "on")))
+
+(defun codec-indicator ()
+  "Return the indicator of `codec-indicator-mode' for the current state.
+The face tells if codec listens: `success' when it listens, `warning'
+when it holds a prompt, `error' after an error, and `shadow' when it
+does not listen."
+  (let* ((state (codec-state))
+         (text (copy-sequence
+                (or (codec--indicator-icon state)
+                    (alist-get state codec-indicator-text)
+                    (symbol-name state)))))
+    ;; Append, so that the icon's font family stays.
+    (add-face-text-property 0 (length text) (codec--indicator-face state)
+                            t text)
+    (concat " "
+            (propertize text
+                        'help-echo (codec--indicator-help state)
+                        'mouse-face 'mode-line-highlight
+                        'local-map codec-indicator-map))))
 
 (defun codec--start ()
   "Start the listener and choose the target."
@@ -488,7 +631,8 @@ BUFFER nil means no target."
                                            (alist-get :data event)))))
     (codec--subscribe buffer 'clean-up
                       (lambda (_event)
-                        (run-at-time 0 nil #'codec--check-target)))))
+                        (run-at-time 0 nil #'codec--check-target))))
+  (force-mode-line-update t))
 
 (defun codec--subscribe (buffer event function)
   "Call FUNCTION on each EVENT in agent-shell BUFFER while it is the target."

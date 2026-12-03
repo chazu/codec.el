@@ -158,16 +158,16 @@ For a three-pedal USB foot switch (PCsensor), program the pedals with
 [footswitch](https://github.com/rgerganov/footswitch):
 
 ```sh
-footswitch -1 -m shift -k f10 -2 -m ctrl -b mouse_middle -3 -m shift -k f12
+footswitch -1 -m shift -k f10 -2 -b mouse_middle -3 -m shift -k f12
 ```
 
 Then bind them:
 
 ```elisp
 (keymap-global-set "S-<f10>" #'codec-cancel)
-(keymap-global-set "C-<down-mouse-2>" #'codec-push-to-talk-start)
-(keymap-global-set "C-<mouse-2>" #'codec-push-to-talk-stop)
-(keymap-global-set "C-<drag-mouse-2>" #'codec-push-to-talk-stop)
+(keymap-global-set "<down-mouse-2>" #'codec-push-to-talk-start)
+(keymap-global-set "<mouse-2>" #'codec-push-to-talk-stop)
+(keymap-global-set "<drag-mouse-2>" #'codec-push-to-talk-stop)
 (keymap-global-set "S-<f12>" #'codec-pedal)
 ```
 
@@ -178,9 +178,20 @@ Then bind them:
 - The right pedal is `codec-pedal`.
 
 The center pedal is a mouse button because Emacs gets no event when a
-keyboard key is released. A mouse button gives `C-down-mouse-2` on
-press and `C-mouse-2` (or `C-drag-mouse-2` if the pointer moved) on
-release.
+keyboard key is released. A middle click gives `down-mouse-2` on press
+and `mouse-2` (or `drag-mouse-2` if the pointer moved) on release.
+
+Use the plain middle button, without a modifier. On the tested
+PCsensor pedal, a modifier with a mouse button (ctrl + middle click)
+does not get to Emacs on macOS.
+
+- These bindings replace the middle-click paste
+  (`mouse-yank-primary`) in Emacs.
+- A mode can bind `mouse-2` on links and buttons. When the pointer is
+  on such text, Emacs uses that binding and not codec. Keep the
+  pointer on plain text.
+- When `codec-mode` is off, the first press also loads the model.
+  This takes a few seconds, and codec loses the speech in that time.
 
 By default (`codec-capture` is `continuous`), codec listens all the
 time, and the center pedal only ends the utterance at once when you

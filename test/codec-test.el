@@ -77,6 +77,8 @@
          (codec-send-trigger 'silence)
          (codec-send-phrases '("send it"))
          (codec-after-send-functions nil)
+         (codec-pedal-repeat-guard nil)
+         (codec--pedal-times nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
          (codec-tts-backend 'say)
@@ -1521,6 +1523,43 @@ STOP-REASON defaults to \"end_turn\"."
         (should (file-exists-p wav))
         (codec-stop-speaking)
         (should-not (file-exists-p wav))))))
+
+(ert-deftest codec-test-pedal-repeat-guard-default ()
+  (should (equal (default-value 'codec-pedal-repeat-guard) 300)))
+
+(ert-deftest codec-test-pedal-repeat-guard ()
+  (codec-test--with-env
+    (let ((codec-pedal-repeat-guard 300))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        ;; A held key: the second call is a repeat and toggles nothing.
+        (codec-pedal)
+        (codec-pedal)
+        (should codec-mode)
+        ;; Each repeat starts the time again.
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.2))
+        (codec-pedal)
+        (should codec-mode)
+        ;; After the guard time, a press counts.
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.5))
+        (codec-pedal)
+        (should-not codec-mode)
+        ;; The cancel pedal has its own time.
+        (codec-cancel)
+        (should (equal (car codec-test--messages) "codec: nothing to cancel"))
+        (setq codec-test--messages nil)
+        (codec-cancel)
+        (should-not codec-test--messages)))))
+
+(ert-deftest codec-test-pedal-repeat-guard-off ()
+  (codec-test--with-env
+    (let ((codec-pedal-repeat-guard nil))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-pedal)
+        (should codec-mode)
+        (codec-pedal)
+        (should-not codec-mode)))))
 
 ;;;; Listener command
 

@@ -558,11 +558,13 @@ was gone, unmute it."
   "Discard what codec did not send yet, as \"scratch that\" does.
 Discard the held prompt, see `codec-hold-phrases', and the utterances
 that wait for a busy agent.  A prompt that codec already sent stays.
-Bind this to a pedal."
+Bind this to a pedal.  A repeat within `codec-pedal-repeat-guard'
+does nothing."
   (interactive)
-  (if (or codec--held codec--held-pending codec--queue codec--flush-timer)
-      (codec--discard)
-    (message "codec: nothing to cancel")))
+  (unless (codec--pedal-repeat-p 'codec-cancel)
+    (if (or codec--held codec--held-pending codec--queue codec--flush-timer)
+        (codec--discard)
+      (message "codec: nothing to cancel"))))
 
 (defun codec-toggle-send-trigger ()
   "Switch `codec-send-trigger' between `silence' and `phrase'."
@@ -1291,14 +1293,37 @@ The listener stays muted if you muted it with `codec-mute'."
     (when (called-interactively-p 'interactive)
       (message (if speaking "codec: stopped speaking" "codec: not speaking")))))
 
+(defcustom codec-pedal-repeat-guard 300
+  "Milliseconds in which `codec-pedal' and `codec-cancel' ignore a repeat.
+A pedal that sends a keyboard key repeats the key while you hold it
+down.  A call of one of these commands less than this time after its
+previous call does nothing, and starts the time again.  nil means
+act on each call."
+  :type '(choice (const :tag "Act on each call" nil) natnum))
+
+(defvar codec--pedal-times nil
+  "When each pedal command was last called, as (COMMAND . FLOAT-TIME).")
+
+(defun codec--pedal-repeat-p (command)
+  "Return non-nil if COMMAND is a repeat, and note the time of this call.
+A repeat is a call within `codec-pedal-repeat-guard' milliseconds of
+the previous call of COMMAND."
+  (let ((now (float-time))
+        (last (alist-get command codec--pedal-times)))
+    (setf (alist-get command codec--pedal-times) now)
+    (and codec-pedal-repeat-guard last
+         (< (* 1000 (- now last)) codec-pedal-repeat-guard))))
+
 (defun codec-pedal ()
   "Stop the speech if codec speaks, else toggle `codec-mode'.
 Bind this to a foot pedal: one press interrupts the agent's summary
-and lets you speak at once."
+and lets you speak at once.  A repeat within
+`codec-pedal-repeat-guard' does nothing."
   (interactive)
-  (if (codec--speaking-p)
-      (codec-stop-speaking)
-    (codec-mode 'toggle)))
+  (unless (codec--pedal-repeat-p 'codec-pedal)
+    (if (codec--speaking-p)
+        (codec-stop-speaking)
+      (codec-mode 'toggle))))
 
 (defun codec--run-tts (start)
   "Make the speech process with START, a function, and make it current.

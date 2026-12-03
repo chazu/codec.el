@@ -529,6 +529,7 @@ does not listen."
   "Stop the listener and the speech, and forget the target and the queue."
   (codec--release-hold "codec-mode is off")
   (codec--reset-speech)
+  (codec--media-release 'capturing)
   (codec--drop-voice-turn)
   (codec--unsubscribe)
   (codec--stop-process)
@@ -605,10 +606,12 @@ ignored.  See `codec-capture'."
   (unless codec--push-to-talk
     (unless codec-mode
       (codec-mode 1))
-    (when (codec--speaking-p)
-      (codec-stop-speaking))
     (setq codec--push-to-talk t
           codec--capturing t)
+    ;; Before the speech stops, so that the music stays paused.
+    (codec--media-hold 'capturing)
+    (when (codec--speaking-p)
+      (codec-stop-speaking))
     (codec--send "start")
     (force-mode-line-update t)))
 
@@ -625,6 +628,7 @@ that the pedal sends; the mouse EVENT is ignored."
     (if (eq codec--capture 'push-to-talk)
         (setq codec--capturing nil)
       (codec--send "start"))
+    (codec--media-release 'capturing)
     (force-mode-line-update t)))
 
 (defun codec-toggle-send-trigger ()
@@ -1400,7 +1404,8 @@ Mute the listener for it.  On error, log it and end the speech."
      (codec--speech-ended))))
 
 (defun codec--speech-started ()
-  "Mute the listener because codec speaks."
+  "Mute the listener because codec speaks, and pause the music."
+  (codec--media-hold 'speaking)
   (unless codec--speech-muted
     (setq codec--speech-muted t)
     (when (and codec-mode (not codec--muted))
@@ -1408,11 +1413,13 @@ Mute the listener for it.  On error, log it and end the speech."
   (force-mode-line-update t))
 
 (defun codec--speech-ended ()
-  "Unmute the listener after speech, unless the user muted it."
+  "Unmute the listener after speech, unless the user muted it.
+Resume the music if codec paused it for nothing else."
   (when codec--speech-muted
     (setq codec--speech-muted nil)
     (when (and codec-mode (not codec--muted))
       (codec--send "unmute")))
+  (codec--media-release 'speaking)
   (force-mode-line-update t))
 
 (defun codec--kill-speech ()
@@ -1426,7 +1433,8 @@ Mute the listener for it.  On error, log it and end the speech."
 (defun codec--reset-speech ()
   "Kill the speech process and forget the speech mute, without unmuting."
   (codec--kill-speech)
-  (setq codec--speech-muted nil))
+  (setq codec--speech-muted nil)
+  (codec--media-release 'speaking))
 
 (defun codec--delete-file (file)
   "Delete FILE if it is non-nil and exists."
@@ -1503,6 +1511,113 @@ After Piper, play its file; after the last step, unmute the listener."
         (when current
           (setq codec--tts-process nil)
           (codec--speech-ended))))))
+
+;;;; Music
+
+(defcustom codec-media-pause-function nil
+  "A function that pauses the music, or nil.
+It takes no arguments, and returns non-nil only if music played and
+it paused it; then codec calls `codec-media-resume-function' later.
+codec calls it when a reason in `codec-media-pause-for' starts.  For
+Spotify on macOS, use `codec-media-spotify-pause'."
+  :type '(choice (const :tag "None" nil) function))
+
+(defcustom codec-media-resume-function nil
+  "A function that resumes the music, or nil.
+It takes no arguments.  codec calls it when the last reason in
+`codec-media-pause-for' ends, and only if
+`codec-media-pause-function' paused the music.  For Spotify on macOS,
+use `codec-media-spotify-resume'."
+  :type '(choice (const :tag "None" nil) function))
+
+(defcustom codec-media-pause-for '(speaking capturing)
+  "When codec pauses the music; see `codec-media-pause-function'.
+A list of reasons: `speaking' while codec speaks a summary, and
+`capturing' while the push-to-talk pedal is held."
+  :type '(set (const :tag "While codec speaks" speaking)
+              (const :tag "While the push-to-talk pedal is held" capturing)))
+
+(defcustom codec-media-spotify-program "osascript"
+  "The osascript program that `codec-media-spotify-pause' runs."
+  :type 'string)
+
+(defvar codec--media-reasons nil
+  "The reasons in `codec-media-pause-for' that are active now.")
+(defvar codec--media-paused nil
+  "Non-nil if codec paused the music and must resume it.")
+(defvar codec--media-error-shown nil
+  "Non-nil once codec showed an error of the music functions.")
+
+(defun codec--media-call (function action)
+  "Call FUNCTION to ACTION the music, and return its value.
+If it signals an error, log it, show it once, and return nil."
+  (condition-case err
+      (funcall function)
+    (error
+     (let ((text (error-message-string err)))
+       (codec--log "cannot %s the music: %s" action text)
+       (unless codec--media-error-shown
+         (setq codec--media-error-shown t)
+         (message "codec: cannot %s the music: %s" action text)))
+     nil)))
+
+(defun codec--media-hold (reason)
+  "Note that REASON starts, and pause the music if it is the first.
+Do nothing if REASON is not in `codec-media-pause-for'."
+  (when (and (memq reason codec-media-pause-for)
+             (not (memq reason codec--media-reasons)))
+    (let ((first (null codec--media-reasons)))
+      (push reason codec--media-reasons)
+      (when (and first codec-media-pause-function)
+        (setq codec--media-paused
+              (and (codec--media-call codec-media-pause-function "pause")
+                   t))))))
+
+(defun codec--media-release (reason)
+  "Note that REASON ends, and resume the music if no reason is left.
+Resume only music that codec paused."
+  (when (memq reason codec--media-reasons)
+    (setq codec--media-reasons (delq reason codec--media-reasons))
+    (when (and (null codec--media-reasons) codec--media-paused)
+      (setq codec--media-paused nil)
+      (when codec-media-resume-function
+        (codec--media-call codec-media-resume-function "resume")))))
+
+(defun codec--osascript (&rest lines)
+  "Run the AppleScript LINES with `codec-media-spotify-program'.
+Return its output, trimmed.  Signal an error if it fails."
+  (with-temp-buffer
+    (let ((status (apply #'call-process codec-media-spotify-program nil t nil
+                         (mapcan (lambda (line) (list "-e" line))
+                                 (copy-sequence lines))))
+          (output (string-trim (buffer-string))))
+      (unless (eql status 0)
+        (error "%s failed: %s %s" codec-media-spotify-program status output))
+      output)))
+
+(defun codec-media-spotify-pause ()
+  "Pause Spotify on macOS, and return non-nil if it was playing.
+Do not start Spotify if it is not running.  For
+`codec-media-pause-function'.  macOS asks once if Emacs may control
+Spotify."
+  (equal (codec--osascript
+          "tell application \"Spotify\""
+          "if it is running then"
+          "if player state is playing then"
+          "pause"
+          "return \"paused\""
+          "end if"
+          "end if"
+          "end tell"
+          "return \"\"")
+         "paused"))
+
+(defun codec-media-spotify-resume ()
+  "Play Spotify on macOS if it is running.
+For `codec-media-resume-function'."
+  (codec--osascript
+   "tell application \"Spotify\" to if it is running then play")
+  nil)
 
 ;;;; Listener process
 

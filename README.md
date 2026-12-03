@@ -201,6 +201,12 @@ shows `Codec:ready` until you press the pedal. A press of the center
 pedal turns `codec-mode` on if it is off, and stops the speech if codec
 speaks.
 
+Sometimes Emacs does not get the release of the center pedal. Then
+codec stops the capture after `codec-push-to-talk-max-hold` seconds
+(60 by default), as a release does, resumes the music, and writes a
+line to `*codec-listener-log*`. To stop it before that time, press and
+release the center pedal again, or turn `codec-mode` off.
+
 **Target.** When you turn on `codec-mode`, the target is the current
 agent-shell buffer, or else the agent-shell buffer you selected most
 recently. If there is no agent-shell buffer, codec starts muted. If the
@@ -342,6 +348,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-compute-type`        | `auto`          | `auto`, or a CTranslate2 compute type such as `int8`. |
 | `codec-silence-ms`          | `900`           | Silence that ends an utterance. |
 | `codec-capture`             | `continuous`    | `continuous`, or `push-to-talk` to capture only while the pedal is held. See [Three pedals](#three-pedals). |
+| `codec-push-to-talk-max-hold` | `60`          | Seconds after which codec stops a push-to-talk capture, if Emacs lost the pedal release; `nil` means no limit. |
 | `codec-pedal-repeat-guard`  | `300`           | Milliseconds in which `codec-pedal` and `codec-cancel` ignore a repeat; `nil` acts on each call. |
 | `codec-drop-phrases`        | `nil`           | Transcripts to drop, besides the built-in list. |
 | `codec-filler-words`        | `nil`           | Filler words, besides the built-in list. A transcript of only filler words is dropped. |
@@ -381,6 +388,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-media-pause-function`| `nil`           | Pauses the music; returns non-nil if music played. See [Music](#music). |
 | `codec-media-resume-function`| `nil`          | Resumes the music. |
 | `codec-media-pause-for`     | `(speaking capturing)` | When to pause: while codec speaks, and while the push-to-talk pedal is held. |
+| `codec-media-resume-delay`  | `0.4`           | Seconds to wait before codec resumes the music; `nil` or `0` resumes at once. |
 | `codec-media-spotify-program`| `"osascript"`  | The program that the Spotify functions run. |
 
 ### Music
@@ -398,6 +406,23 @@ yourself, it stays paused. If Spotify is not running, codec does not
 start it. The first time, macOS asks if Emacs may control Spotify
 (Automation permission). If the pause or resume function fails, codec
 logs the error to `*codec-listener-log*`, shows it once, and goes on.
+
+codec does not resume the music at once. It waits
+`codec-media-resume-delay` seconds (0.4 by default). If codec speaks
+again or you press the pedal again in this time, the music stays
+paused. Thus a short pedal press, a double press, or a new speech
+that stops the old one does not pause the music right after a resume.
+When you turn off `codec-mode` or quit Emacs, codec resumes the music
+at once.
+
+Spotify reports its new state some hundred milliseconds after a play
+or a pause. The Spotify functions know this:
+
+- Less than 1 second after codec resumed Spotify, the pause function
+  pauses without a check of the state.
+- About 0.5 seconds after a play, the resume function checks that
+  Spotify plays. If it does not, and codec did not pause the music
+  again, it plays once more and writes a line to the log.
 
 For another player, set the two options to your own functions. The
 pause function takes no arguments and returns non-nil only if music

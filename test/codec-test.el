@@ -87,6 +87,11 @@
          (codec--media-reasons nil)
          (codec--media-paused nil)
          (codec--media-error-shown nil)
+         ;; Resume at once, as the old music tests expect.
+         (codec-media-resume-delay 0)
+         (codec--media-resume-timer nil)
+         (codec--media-resumed-at nil)
+         (kill-emacs-hook nil)
          (codec--pedal-times nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
@@ -145,6 +150,10 @@
            (progn ,@body)
          (codec-mode -1)
          (codec--reset-speech)
+         ;; No timer may run after the test, with the real osascript.
+         (dolist (timer (list codec--media-resume-timer))
+           (when timer
+             (cancel-timer timer)))
          (delete-file codec-test--tts-log)
          (dolist (buffer (buffer-list))
            (unless (memq buffer buffers-before)
@@ -1818,6 +1827,91 @@ The stubs record their calls in `codec-test--media'."
       (with-current-buffer codec-log-buffer
         (should (string-match-p "cannot resume the music: No resume"
                                 (buffer-string)))))))
+
+(defun codec-test--idle (seconds)
+  "Wait SECONDS and run the timers that are due."
+  (codec-test--wait-for #'ignore seconds))
+
+(ert-deftest codec-test-media-resume-delay-keeps-paused ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should codec--media-resume-timer)
+        (should (equal codec-test--media '(pause)))
+        ;; A new reason in the delay: no resume, and no second pause.
+        (codec-push-to-talk-start)
+        (should-not codec--media-resume-timer)
+        (should codec--media-paused)
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(pause)))
+        ;; A new speech that interrupts the old one does the same.
+        (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+        (codec-speak "One.")
+        (codec-push-to-talk-stop)
+        (codec-speak "Two.")
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(pause)))
+        ;; The last release resumes once.
+        (codec-stop-speaking)
+        (should (equal codec-test--media '(pause)))
+        (should (codec-test--wait-for
+                 (lambda () (equal codec-test--media '(resume pause)))))
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-paused)))))
+
+(ert-deftest codec-test-media-resume-delay-resumes-once ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--media '(pause)))
+        (should (memq #'codec--media-stop kill-emacs-hook))
+        (should (codec-test--wait-for
+                 (lambda () (equal codec-test--media '(resume pause)))))
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-resume-timer)
+        (should-not codec--media-paused)
+        (should-not (memq #'codec--media-stop kill-emacs-hook))))))
+
+(ert-deftest codec-test-media-mode-off-resumes-at-once ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should codec--media-resume-timer)
+        (codec-mode -1)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-resume-timer)
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        ;; Emacs exit resumes too.
+        (setq codec-test--media nil)
+        (codec--media-hold 'speaking)
+        (should (equal codec-test--media '(pause)))
+        (run-hooks 'kill-emacs-hook)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-reasons)))))
+
+(ert-deftest codec-test-media-resume-delay-nil-functions ()
+  (codec-test--with-env
+    (let ((codec-media-resume-delay 0.05)
+          (codec-media-pause-function (lambda () t)))
+      (codec--media-hold 'capturing)
+      (codec--media-release 'capturing)
+      (should codec--media-resume-timer)
+      (should (codec-test--wait-for (lambda () (not codec--media-paused))))
+      (should-not codec--media-resumed-at))
+    (codec--media-stop)
+    (should-not codec--media-paused)))
 
 (defun codec-test--osascript-runs (log)
   "Return the runs of test/fake-osascript.sh in LOG, as argument lists."

@@ -1956,6 +1956,47 @@ STOP-REASON defaults to \"end_turn\"."
       (should (equal codec-test--commands '("start")))
       (should (eq (codec-state) 'listening)))))
 
+(ert-deftest codec-test-push-to-talk-from-mode-off-reply-is-spoken ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+      (codec-test--with-media t
+        (codec-test--with-listener-states
+          ;; The center pedal turns codec on.
+          (with-current-buffer shell
+            (codec-push-to-talk-start))
+          (should (codec-test--wait-for (lambda () codec--ready)))
+          (codec-push-to-talk-stop)
+          (should (eq (codec-state) 'stopped))
+          (should (equal codec-test--media '(resume pause)))
+          ;; The transcript comes after the release.
+          (codec-test--say "What happened?")
+          (should (codec-test--wait-for
+                   (lambda () (codec-test--sent-texts))))
+          (should codec--voice-turn)
+          (should (eq (codec-state) 'stopped))
+          ;; The reply is spoken, with the music paused.
+          (setq codec-test--media nil
+                codec-test--commands nil)
+          (codec-test--fire-reply shell '("<spoken>Tests pass.</spoken>"))
+          (should (codec--speaking-p))
+          (should (equal (codec-test--speech) "Tests pass."))
+          (should (eq (codec-state) 'speaking))
+          (should (equal codec-test--media '(pause)))
+          (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+          (should (equal (codec-test--tts-runs) '(("Tests pass."))))
+          (should (equal codec-test--media '(resume pause)))
+          ;; After the speech codec still does not listen.
+          (should (equal codec-test--commands '("unmute" "mute")))
+          (should-not codec--capturing)
+          (should (eq (codec-state) 'stopped))
+          (should (equal (substring-no-properties (codec--mode-line))
+                         " Codec:ready"))
+          (should (codec-test--wait-for
+                   (lambda () (equal (seq-take codec-test--listener-states 2)
+                                     '("stopped" "muted"))))))))))
+
 (ert-deftest codec-test-pedal-during-push-to-talk ()
   (codec-test--with-env
     (let ((codec-pedal-action 'capture))

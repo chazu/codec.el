@@ -381,6 +381,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-media-pause-function`| `nil`           | Pauses the music; returns non-nil if music played. See [Music](#music). |
 | `codec-media-resume-function`| `nil`          | Resumes the music. |
 | `codec-media-pause-for`     | `(speaking capturing)` | When to pause: while codec speaks, and while the push-to-talk pedal is held. |
+| `codec-media-resume-delay`  | `0.4`           | Seconds to wait before codec resumes the music; `nil` or `0` resumes at once. |
 | `codec-media-spotify-program`| `"osascript"`  | The program that the Spotify functions run. |
 
 ### Music
@@ -398,6 +399,23 @@ yourself, it stays paused. If Spotify is not running, codec does not
 start it. The first time, macOS asks if Emacs may control Spotify
 (Automation permission). If the pause or resume function fails, codec
 logs the error to `*codec-listener-log*`, shows it once, and goes on.
+
+codec does not resume the music at once. It waits
+`codec-media-resume-delay` seconds (0.4 by default). If codec speaks
+again or you press the pedal again in this time, the music stays
+paused. Thus a short pedal press, a double press, or a new speech
+that stops the old one does not pause the music right after a resume.
+When you turn off `codec-mode` or quit Emacs, codec resumes the music
+at once.
+
+Spotify reports its new state some hundred milliseconds after a play
+or a pause. The Spotify functions know this:
+
+- Less than 1 second after codec resumed Spotify, the pause function
+  pauses without a check of the state.
+- About 0.5 seconds after a play, the resume function checks that
+  Spotify plays. If it does not, and codec did not pause the music
+  again, it plays once more and writes a line to the log.
 
 For another player, set the two options to your own functions. The
 pause function takes no arguments and returns non-nil only if music

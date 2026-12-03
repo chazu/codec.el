@@ -126,7 +126,7 @@ not in the list at all, your Emacs build may lack
 | `codec-pedal`      | Stop the speech if codec speaks; else toggle `codec-mode`.    |
 | `codec-cancel`     | Discard the held prompt and the queued utterances, as "scratch that" does. |
 | `codec-push-to-talk-start` | Capture the microphone while the pedal is held. Turns `codec-mode` on if it is off. |
-| `codec-push-to-talk-stop`  | Stop the capture and send what you said. |
+| `codec-push-to-talk-stop`  | Stop the capture and send what you said as one message. |
 | `codec-stop-speaking` | Stop the speech at once and listen again (barge-in).       |
 | `codec-set-target` | Send voice prompts to another agent-shell buffer.             |
 | `codec-mute`       | Stop sending. The listener discards audio.                    |
@@ -193,13 +193,17 @@ does not get to Emacs on macOS.
 - When `codec-mode` is off, the first press also loads the model.
   This takes a few seconds, and codec loses the speech in that time.
 
+While you hold the center pedal, codec sends nothing, also when you
+stop to think. When you release the pedal, codec sends all you said
+during the hold as one message. A hold longer than 5 minutes is cut
+into parts.
+
 By default (`codec-capture` is `continuous`), codec listens all the
-time, and the center pedal only ends the utterance at once when you
-release it. Set `codec-capture` to `push-to-talk` to capture only while
-you hold the pedal. Then `codec-mode` on means ready: the mode line
-shows `Codec:ready` until you press the pedal. A press of the center
-pedal turns `codec-mode` on if it is off, and stops the speech if codec
-speaks.
+time, also when the pedal is up. Set `codec-capture` to `push-to-talk`
+to capture only while you hold the pedal. Then `codec-mode` on means
+ready: the mode line shows `Codec:ready` until you press the pedal. A
+press of the center pedal turns `codec-mode` on if it is off, and stops
+the speech if codec speaks.
 
 Sometimes Emacs does not get the release of the center pedal. Then
 codec stops the capture after `codec-push-to-talk-max-hold` seconds
@@ -612,12 +616,17 @@ fatal; other errors (one bad transcription) are not.
 | `unmute` | Listen again. |
 | `stop`   | Stop capture, and transcribe the utterance in progress. |
 | `start`  | Start capture. |
+| `hold`   | Start capture, and keep the utterance going until `release`: silence does not end it. |
+| `release` | End the hold, transcribe all its speech as one utterance, and go back to the capture state from before the hold. |
 | `quit`   | Exit. End of file on stdin also exits. |
 
-codec uses `start` and `stop` for push-to-talk. With `codec-capture`
-set to `push-to-talk`, it starts the listener with `--no-autostart`,
-sends `start` on pedal press, and sends `stop` on pedal release. With
-`continuous`, it sends `start` again right after `stop`.
+codec uses `hold` and `release` for push-to-talk: it sends `hold` on
+pedal press and `release` on pedal release. With `codec-capture` set
+to `push-to-talk`, it starts the listener with `--no-autostart`, so
+the listener is stopped again after `release`. An utterance in
+progress when `hold` comes becomes the start of the held one. `stop`
+or `mute` during a hold ends the hold. A `release` without a hold, or
+a second `hold`, does nothing.
 
 **Stderr** has the logs.
 

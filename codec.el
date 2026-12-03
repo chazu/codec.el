@@ -634,23 +634,23 @@ ignored.  See `codec-capture'."
     (codec--media-hold 'capturing)
     (when (codec--speaking-p)
       (codec-stop-speaking))
-    (codec--send "start")
+    (codec--send "hold")
     (force-mode-line-update t)))
 
 (defun codec-push-to-talk-stop (&optional _event)
   "Stop the capture that `codec-push-to-talk-start' started.
-The listener transcribes what you said.  With `codec-capture'
-`continuous', it captures again at once.  A call without a start does
-nothing.  Bind this to the click and drag events of the mouse button
-that the pedal sends; the mouse EVENT is ignored."
+The listener sends all you said while the pedal was held as one
+utterance.  With `codec-capture' `continuous', it captures again at
+once.  A call without a start does nothing.  Bind this to the click
+and drag events of the mouse button that the pedal sends; the mouse
+EVENT is ignored."
   (interactive)
   (codec--push-to-talk-cancel-timer)
   (when codec--push-to-talk
     (setq codec--push-to-talk nil)
-    (codec--send "stop")
-    (if (eq codec--capture 'push-to-talk)
-        (setq codec--capturing nil)
-      (codec--send "start"))
+    (codec--send "release")
+    (when (eq codec--capture 'push-to-talk)
+      (setq codec--capturing nil))
     (force-mode-line-update t))
   ;; Always, so that a stop clears a hold fully.
   (codec--media-release 'capturing))

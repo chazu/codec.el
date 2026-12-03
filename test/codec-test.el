@@ -1594,18 +1594,19 @@ STOP-REASON defaults to \"end_turn\"."
     (should (eq (codec-state) 'listening))
     (setq codec-test--commands nil)
     (codec-push-to-talk-start)
-    (should (equal codec-test--commands '("start")))
+    (should (equal codec-test--commands '("hold")))
     (should (eq (codec-state) 'listening))
     ;; A repeat of the start sends nothing.
     (codec-push-to-talk-start)
-    (should (equal codec-test--commands '("start")))
-    ;; The stop ends the utterance, and capture goes on.
+    (should (equal codec-test--commands '("hold")))
+    ;; The release sends the held utterance, and the listener captures
+    ;; again by itself.
     (codec-push-to-talk-stop)
-    (should (equal codec-test--commands '("start" "stop" "start")))
+    (should (equal codec-test--commands '("release" "hold")))
     (should (eq (codec-state) 'listening))
     ;; A stop without a start does nothing.
     (codec-push-to-talk-stop)
-    (should (equal codec-test--commands '("start" "stop" "start")))))
+    (should (equal codec-test--commands '("release" "hold")))))
 
 (ert-deftest codec-test-push-to-talk-capture ()
   (codec-test--with-env
@@ -1618,12 +1619,12 @@ STOP-REASON defaults to \"end_turn\"."
                      " Codec:ready"))
       (setq codec-test--commands nil)
       (codec-push-to-talk-start)
-      (should (equal codec-test--commands '("start")))
+      (should (equal codec-test--commands '("hold")))
       (should (eq (codec-state) 'listening))
       (codec-test--say "Run the tests.")
       (should (codec-test--wait-for (lambda () codec-test--sent)))
       (codec-push-to-talk-stop)
-      (should (equal codec-test--commands '("stop" "say Run the tests." "start")))
+      (should (equal codec-test--commands '("release" "say Run the tests." "hold")))
       (should (eq (codec-state) 'stopped))
       (codec-push-to-talk-stop)
       (should (equal (length codec-test--commands) 3)))))
@@ -1644,7 +1645,7 @@ STOP-REASON defaults to \"end_turn\"."
       (with-current-buffer (codec-test--shell "*agent-shell a*")
         (codec-push-to-talk-start))
       (should codec-mode)
-      (should (equal codec-test--commands '("start")))
+      (should (equal codec-test--commands '("hold")))
       (should (codec-test--wait-for (lambda () codec--ready)))
       (should (eq (codec-state) 'listening))
       (codec-push-to-talk-stop)
@@ -1669,7 +1670,7 @@ STOP-REASON defaults to \"end_turn\"."
         ;; Emacs never gets the release.
         (should (codec-test--wait-for (lambda () (not codec--push-to-talk))))
         (should-not codec--push-to-talk-timer)
-        (should (equal codec-test--commands '("start" "stop" "start")))
+        (should (equal codec-test--commands '("release" "hold")))
         (should (equal codec-test--media '(resume pause)))
         (should-not codec--media-reasons)
         (with-current-buffer codec-log-buffer
@@ -1677,7 +1678,7 @@ STOP-REASON defaults to \"end_turn\"."
                                   (buffer-string))))
         ;; A late release does nothing more.
         (codec-push-to-talk-stop)
-        (should (equal codec-test--commands '("start" "stop" "start")))))))
+        (should (equal codec-test--commands '("release" "hold")))))))
 
 (ert-deftest codec-test-push-to-talk-release-cancels-max-hold ()
   (codec-test--with-env
@@ -1693,7 +1694,7 @@ STOP-REASON defaults to \"end_turn\"."
       (codec-push-to-talk-stop)
       (should-not codec--push-to-talk-timer)
       (codec-test--idle 0.15)
-      (should (equal codec-test--commands '("start" "stop" "start")))
+      (should (equal codec-test--commands '("release" "hold")))
       (with-current-buffer codec-log-buffer
         (should-not (string-match-p "no pedal release" (buffer-string))))
       ;; nil means no limit.
@@ -1745,7 +1746,7 @@ STOP-REASON defaults to \"end_turn\"."
     (setq codec-test--commands nil)
     (codec-push-to-talk-start)
     (should-not (codec--speaking-p))
-    (should (equal codec-test--commands '("start" "unmute")))
+    (should (equal codec-test--commands '("hold" "unmute")))
     (should (eq (codec-state) 'listening))))
 
 (ert-deftest codec-test-push-to-talk-keeps-mute ()
@@ -1757,7 +1758,7 @@ STOP-REASON defaults to \"end_turn\"."
     (codec-push-to-talk-stop)
     (should codec--muted)
     (should (eq (codec-state) 'muted))
-    (should (equal codec-test--commands '("start" "stop" "start")))))
+    (should (equal codec-test--commands '("release" "hold")))))
 
 ;;;; Music
 

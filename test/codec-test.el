@@ -79,6 +79,8 @@
          (codec-after-send-functions nil)
          (codec-pedal-repeat-guard nil)
          (codec-capture 'continuous)
+         (codec-push-to-talk-max-hold nil)
+         (codec--push-to-talk-timer nil)
          (codec-media-pause-function nil)
          (codec-media-resume-function nil)
          (codec-media-pause-for '(speaking capturing))
@@ -87,6 +89,13 @@
          (codec--media-reasons nil)
          (codec--media-paused nil)
          (codec--media-error-shown nil)
+         ;; Resume at once, as the old music tests expect.
+         (codec-media-resume-delay 0)
+         (codec--media-resume-timer nil)
+         (codec--media-resumed-at nil)
+         (codec--media-spotify-check-delay 0.05)
+         (codec--media-spotify-check-timer nil)
+         (kill-emacs-hook nil)
          (codec--pedal-times nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
@@ -145,6 +154,12 @@
            (progn ,@body)
          (codec-mode -1)
          (codec--reset-speech)
+         ;; No timer may run after the test, with the real osascript.
+         (dolist (timer (list codec--media-resume-timer
+                              codec--media-spotify-check-timer
+                              codec--push-to-talk-timer))
+           (when timer
+             (cancel-timer timer)))
          (delete-file codec-test--tts-log)
          (dolist (buffer (buffer-list))
            (unless (memq buffer buffers-before)
@@ -1643,6 +1658,85 @@ STOP-REASON defaults to \"end_turn\"."
       (codec-push-to-talk-stop)
       (should-not codec-test--commands))))
 
+(ert-deftest codec-test-push-to-talk-max-hold-stops-lost-release ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-push-to-talk-max-hold 0.05))
+        (setq codec-test--commands nil)
+        (codec-push-to-talk-start)
+        (should codec--push-to-talk-timer)
+        (should (equal codec-test--media '(pause)))
+        ;; Emacs never gets the release.
+        (should (codec-test--wait-for (lambda () (not codec--push-to-talk))))
+        (should-not codec--push-to-talk-timer)
+        (should (equal codec-test--commands '("release" "hold")))
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-reasons)
+        (with-current-buffer codec-log-buffer
+          (should (string-match-p "no pedal release after 0.05 seconds"
+                                  (buffer-string))))
+        ;; A late release does nothing more.
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--commands '("release" "hold")))))))
+
+(ert-deftest codec-test-push-to-talk-release-cancels-max-hold ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (let ((codec-push-to-talk-max-hold 0.05))
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (let ((timer codec--push-to-talk-timer))
+        (should timer)
+        ;; A repeat of the start keeps the timer and sends nothing.
+        (codec-push-to-talk-start)
+        (should (eq codec--push-to-talk-timer timer)))
+      (codec-push-to-talk-stop)
+      (should-not codec--push-to-talk-timer)
+      (codec-test--idle 0.15)
+      (should (equal codec-test--commands '("release" "hold")))
+      (with-current-buffer codec-log-buffer
+        (should-not (string-match-p "no pedal release" (buffer-string))))
+      ;; nil means no limit.
+      (let ((codec-push-to-talk-max-hold nil))
+        (codec-push-to-talk-start)
+        (should-not codec--push-to-talk-timer)
+        (codec-push-to-talk-stop)))))
+
+(ert-deftest codec-test-push-to-talk-mode-off-clears-hold ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk)
+          (codec-push-to-talk-max-hold 0.05)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--with-media t
+        (codec-test--start shell)
+        (codec-push-to-talk-start)
+        (codec-mode -1)
+        (should-not codec--push-to-talk)
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))
+        ;; A restart of the mode clears a hold too.
+        (setq codec-test--media nil)
+        (codec-test--start shell)
+        (codec-push-to-talk-start)
+        (codec-test--start shell)
+        (should-not codec--push-to-talk)
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))
+        ;; So does a listener that stops.
+        (setq codec-test--media nil)
+        (codec-push-to-talk-start)
+        (delete-process codec--process)
+        (should (codec-test--wait-for (lambda () (not codec--push-to-talk))))
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))))))
+
 (ert-deftest codec-test-push-to-talk-stops-speech ()
   (codec-test--with-env
     (codec-test--start (codec-test--shell "*agent-shell a*"))
@@ -1820,6 +1914,91 @@ The stubs record their calls in `codec-test--media'."
         (should (string-match-p "cannot resume the music: No resume"
                                 (buffer-string)))))))
 
+(defun codec-test--idle (seconds)
+  "Wait SECONDS and run the timers that are due."
+  (codec-test--wait-for #'ignore seconds))
+
+(ert-deftest codec-test-media-resume-delay-keeps-paused ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should codec--media-resume-timer)
+        (should (equal codec-test--media '(pause)))
+        ;; A new reason in the delay: no resume, and no second pause.
+        (codec-push-to-talk-start)
+        (should-not codec--media-resume-timer)
+        (should codec--media-paused)
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(pause)))
+        ;; A new speech that interrupts the old one does the same.
+        (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+        (codec-speak "One.")
+        (codec-push-to-talk-stop)
+        (codec-speak "Two.")
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(pause)))
+        ;; The last release resumes once.
+        (codec-stop-speaking)
+        (should (equal codec-test--media '(pause)))
+        (should (codec-test--wait-for
+                 (lambda () (equal codec-test--media '(resume pause)))))
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-paused)))))
+
+(ert-deftest codec-test-media-resume-delay-resumes-once ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--media '(pause)))
+        (should (memq #'codec--media-stop kill-emacs-hook))
+        (should (codec-test--wait-for
+                 (lambda () (equal codec-test--media '(resume pause)))))
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-resume-timer)
+        (should-not codec--media-paused)
+        (should-not (memq #'codec--media-stop kill-emacs-hook))))))
+
+(ert-deftest codec-test-media-mode-off-resumes-at-once ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-media-resume-delay 0.05))
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should codec--media-resume-timer)
+        (codec-mode -1)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-resume-timer)
+        (codec-test--idle 0.15)
+        (should (equal codec-test--media '(resume pause)))
+        ;; Emacs exit resumes too.
+        (setq codec-test--media nil)
+        (codec--media-hold 'speaking)
+        (should (equal codec-test--media '(pause)))
+        (run-hooks 'kill-emacs-hook)
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-reasons)))))
+
+(ert-deftest codec-test-media-resume-delay-nil-functions ()
+  (codec-test--with-env
+    (let ((codec-media-resume-delay 0.05)
+          (codec-media-pause-function (lambda () t)))
+      (codec--media-hold 'capturing)
+      (codec--media-release 'capturing)
+      (should codec--media-resume-timer)
+      (should (codec-test--wait-for (lambda () (not codec--media-paused))))
+      (should-not codec--media-resumed-at))
+    (codec--media-stop)
+    (should-not codec--media-paused)))
+
 (defun codec-test--osascript-runs (log)
   "Return the runs of test/fake-osascript.sh in LOG, as argument lists."
   (with-temp-buffer
@@ -1861,6 +2040,87 @@ The stubs record their calls in `codec-test--media'."
               (should (string-match-p "cannot pause the music: .*not allowed"
                                       (buffer-string)))))
         (delete-file log)))))
+
+(defconst codec-test--spotify-play
+  '("-e" "tell application \"Spotify\" to if it is running then play")
+  "The run of test/fake-osascript.sh for a Spotify play.")
+
+(ert-deftest codec-test-media-spotify-pause-after-resume ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (let ((log (make-temp-file "codec-osascript-log"))
+          (codec-media-pause-function #'codec-media-spotify-pause)
+          (codec-media-resume-function #'codec-media-spotify-resume))
+      (unwind-protect
+          (progn
+            (setenv "CODEC_FAKE_OSASCRIPT_LOG" log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (codec-push-to-talk-start)
+            (codec-push-to-talk-stop)
+            (should codec--media-resumed-at)
+            ;; Spotify still says it does not play: pause all the same.
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "")
+            (codec-push-to-talk-start)
+            (should codec--media-paused)
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 3))
+              (should (equal (nth 1 runs) codec-test--spotify-play))
+              (should (equal (nth 2 runs)
+                             '("-e" "tell application \"Spotify\" to if it is running then pause"))))
+            (codec-push-to-talk-stop)
+            (should (= (length (codec-test--osascript-runs log)) 4))
+            ;; Long after the resume, the pause checks the state again.
+            (setq codec--media-resumed-at (- (float-time) 5))
+            (should-not (codec-media-spotify-pause))
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 5))
+              (should (string-match-p "if player state is playing then"
+                                      (string-join (nth 4 runs) "\n")))))
+        (delete-file log)))))
+
+(ert-deftest codec-test-media-spotify-resume-retry ()
+  (codec-test--with-env
+    (let ((log (make-temp-file "codec-osascript-log")))
+      (unwind-protect
+          (progn
+            (setenv "CODEC_FAKE_OSASCRIPT_LOG" log)
+            ;; Spotify does not play after the play: play once more.
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (should-not (codec-media-spotify-resume))
+            (should (equal (codec-test--osascript-runs log)
+                           (list codec-test--spotify-play)))
+            (should (codec-test--wait-for
+                     (lambda ()
+                       (= (length (codec-test--osascript-runs log)) 3))))
+            (codec-test--idle 0.15)
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 3))
+              (should (string-match-p "if player state is playing then"
+                                      (string-join (nth 1 runs) "\n")))
+              (should (equal (nth 2 runs) codec-test--spotify-play)))
+            (with-current-buffer codec-log-buffer
+              (should (string-match-p "Spotify does not play after a resume"
+                                      (buffer-string))))
+            ;; Spotify plays: no second play.
+            (delete-file log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "playing")
+            (codec-media-spotify-resume)
+            (should (codec-test--wait-for
+                     (lambda ()
+                       (= (length (codec-test--osascript-runs log)) 2))))
+            (codec-test--idle 0.15)
+            (should (= (length (codec-test--osascript-runs log)) 2))
+            ;; A reason is active again: no check, no second play.
+            (delete-file log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (codec-media-spotify-resume)
+            (setq codec--media-reasons '(speaking))
+            (codec-test--idle 0.15)
+            (should-not codec--media-spotify-check-timer)
+            (should (equal (codec-test--osascript-runs log)
+                           (list codec-test--spotify-play))))
+        (when (file-exists-p log)
+          (delete-file log))))))
 
 ;;;; Listener command
 

@@ -49,7 +49,11 @@
 ;;   (keymap-global-set "S-<f12>" #'codec-pedal)
 ;;
 ;; The pedal stops the speech if codec speaks, and otherwise toggles
-;; `codec-mode'.
+;; `codec-mode'.  With more pedals, bind `codec-cancel' to discard
+;; what is not sent yet, and `codec-push-to-talk-start' and
+;; `codec-push-to-talk-stop' to the press and release of a pedal that
+;; sends a mouse button; see `codec-capture'.  codec can pause your
+;; music while it speaks; see `codec-media-pause-function'.
 ;;
 ;; See README.md for setup, the microphone permission on macOS, and
 ;; the listener protocol.

@@ -367,6 +367,18 @@ def test_stop_flushes_and_start_resumes():
     assert events.types() == ["stopped", "listening"]
 
 
+
+def test_unmute_while_stopped_does_not_capture():
+    # codec unmutes after its speech; a stopped capture must stay stopped.
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("mute")
+    listener.handle_command("unmute")
+    assert listener.state() == "stopped"
+    assert not listener.active
+    speak(listener)
+    assert listener.utterances.empty()
+    assert events.types() == ["muted", "stopped"]
+
 def test_no_autostart_waits_for_start():
     listener, events = make_listener(capturing=False)
     assert listener.state() == "stopped"

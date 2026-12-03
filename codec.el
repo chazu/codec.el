@@ -137,6 +137,15 @@ tests\", is sent.  Case and punctuation do not matter."
 Run the listener with --help for the full list."
   :type '(repeat string))
 
+(defcustom codec-capture 'continuous
+  "When the listener captures the microphone.
+`continuous' captures all the time while `codec-mode' is on.
+`push-to-talk' captures only while you hold a pedal down, from
+`codec-push-to-talk-start' to `codec-push-to-talk-stop'; `codec-mode'
+on only means ready.  A change takes effect when `codec-mode' starts."
+  :type '(choice (const :tag "All the time" continuous)
+                 (const :tag "While a pedal is held" push-to-talk)))
+
 (defcustom codec-spoken-open "<spoken>"
   "The tag that opens the spoken summary in a reply to a voice prompt."
   :type 'string)
@@ -227,6 +236,7 @@ phrase is text."
     (starting . " Codec:…")
     (listening . " Codec:on")
     (muted . " Codec:muted")
+    (stopped . " Codec:ready")
     (held . " Codec:held")
     (speaking . " Codec:speaking")
     (error . " Codec:err"))
@@ -238,6 +248,7 @@ phrase is text."
     (starting . "nf-md-timer_sand")
     (listening . "nf-md-microphone")
     (muted . "nf-md-microphone_variant_off")
+    (stopped . "nf-md-microphone_outline")
     (held . "nf-md-microphone_plus")
     (speaking . "nf-md-volume_high")
     (error . "nf-md-alert"))
@@ -253,6 +264,7 @@ with a name that nerd-icons does not know, gets its text in
     (starting . "mic:...")
     (listening . "mic:ON")
     (muted . "mic:muted")
+    (stopped . "mic:ready")
     (held . "mic:held")
     (speaking . "mic:speak")
     (error . "mic:ERR"))
@@ -308,6 +320,12 @@ the preamble."
   "The text that codec put in the target's prompt while held, oldest first.
 Each element is (START END TEXT): markers around the text, and the text
 as codec inserted it.")
+(defvar codec--capture nil
+  "The value of `codec-capture' when the listener started.")
+(defvar codec--capturing nil
+  "Non-nil while codec has the listener capture the microphone.")
+(defvar codec--push-to-talk nil
+  "Non-nil while the push-to-talk pedal is held down.")
 (defvar codec--held-pending nil
   "Held transcripts that are not in the prompt yet, oldest first.
 codec cannot insert text while the agent is busy.")
@@ -337,7 +355,9 @@ it speaks.  Typed prompts get no speech.
 
 \\[codec-mute] and \\[codec-unmute] pause and resume listening.
 \\[codec-stop-speaking] stops the speech at once, and \\[codec-pedal]
-does that or toggles the mode.
+does that or toggles the mode.  \\[codec-cancel] discards what is not
+sent yet.  With `codec-capture' set to `push-to-talk', codec captures
+only from \\[codec-push-to-talk-start] to \\[codec-push-to-talk-stop].
 
 For a foot pedal that sends S-<f12>:
 
@@ -350,13 +370,15 @@ For a foot pedal that sends S-<f12>:
 
 (defun codec-state ()
   "Return the state of `codec-mode'.
-One of the symbols off, starting, listening, muted, held, speaking
-or error."
+One of the symbols off, starting, listening, muted, stopped, held,
+speaking or error.  stopped means ready, but the listener does not
+capture; see `codec-capture'."
   (cond ((not codec-mode) 'off)
         (codec--error 'error)
         ((not codec--ready) 'starting)
         ((codec--speaking-p) 'speaking)
         (codec--muted 'muted)
+        ((not codec--capturing) 'stopped)
         (codec--held 'held)
         (t 'listening)))
 
@@ -458,6 +480,7 @@ what you say."
                           "listening"))
             ('held "listening, the prompt is held")
             ('muted "muted, not listening")
+            ('stopped "ready, not listening; hold the push-to-talk pedal")
             ('speaking "speaking, the listener is muted")
             ('starting "starting, not listening yet")
             ('error (format "error, not listening: %s" codec--error))
@@ -489,6 +512,8 @@ does not listen."
 (defun codec--start ()
   "Start the listener and choose the target."
   (codec--stop)
+  (setq codec--capture codec-capture
+        codec--capturing (not (eq codec-capture 'push-to-talk)))
   (codec--set-target (codec--pick-target))
   (condition-case err
       (setq codec--process (codec--make-process))
@@ -513,6 +538,9 @@ does not listen."
         codec--device nil
         codec--muted nil
         codec--muted-for-target nil
+        codec--capture nil
+        codec--capturing nil
+        codec--push-to-talk nil
         codec--error nil
         codec--last-error nil)
   (force-mode-line-update t))
@@ -565,6 +593,39 @@ does nothing."
     (if (or codec--held codec--held-pending codec--queue codec--flush-timer)
         (codec--discard)
       (message "codec: nothing to cancel"))))
+
+(defun codec-push-to-talk-start (&optional _event)
+  "Capture the microphone until `codec-push-to-talk-stop'.
+Turn on `codec-mode' first if it is off, and stop the speech if codec
+speaks.  A call while the pedal is held does nothing.  Bind this to
+the down event of a pedal that sends a mouse button, since only a
+mouse button tells Emacs when it is released; the mouse EVENT is
+ignored.  See `codec-capture'."
+  (interactive)
+  (unless codec--push-to-talk
+    (unless codec-mode
+      (codec-mode 1))
+    (when (codec--speaking-p)
+      (codec-stop-speaking))
+    (setq codec--push-to-talk t
+          codec--capturing t)
+    (codec--send "start")
+    (force-mode-line-update t)))
+
+(defun codec-push-to-talk-stop (&optional _event)
+  "Stop the capture that `codec-push-to-talk-start' started.
+The listener transcribes what you said.  With `codec-capture'
+`continuous', it captures again at once.  A call without a start does
+nothing.  Bind this to the click and drag events of the mouse button
+that the pedal sends; the mouse EVENT is ignored."
+  (interactive)
+  (when codec--push-to-talk
+    (setq codec--push-to-talk nil)
+    (codec--send "stop")
+    (if (eq codec--capture 'push-to-talk)
+        (setq codec--capturing nil)
+      (codec--send "start"))
+    (force-mode-line-update t)))
 
 (defun codec-toggle-send-trigger ()
   "Switch `codec-send-trigger' between `silence' and `phrase'."
@@ -1478,6 +1539,7 @@ After Piper, play its file; after the last step, unmute the listener."
                   (copy-sequence codec-drop-phrases))
           (mapcan (lambda (word) (list "--filler-word" word))
                   (copy-sequence codec-filler-words))
+          (and (eq codec-capture 'push-to-talk) (list "--no-autostart"))
           codec-listener-extra-args))
 
 (defun codec--make-process ()

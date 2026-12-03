@@ -78,6 +78,7 @@
          (codec-send-phrases '("send it"))
          (codec-after-send-functions nil)
          (codec-pedal-repeat-guard nil)
+         (codec-capture 'continuous)
          (codec--pedal-times nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
@@ -1561,6 +1562,101 @@ STOP-REASON defaults to \"end_turn\"."
         (codec-pedal)
         (should-not codec-mode)))))
 
+;;;; Push-to-talk
+
+(ert-deftest codec-test-push-to-talk-continuous ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (should-not (member "--no-autostart" (process-command codec--process)))
+    (should (eq (codec-state) 'listening))
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (should (equal codec-test--commands '("start")))
+    (should (eq (codec-state) 'listening))
+    ;; A repeat of the start sends nothing.
+    (codec-push-to-talk-start)
+    (should (equal codec-test--commands '("start")))
+    ;; The stop ends the utterance, and capture goes on.
+    (codec-push-to-talk-stop)
+    (should (equal codec-test--commands '("start" "stop" "start")))
+    (should (eq (codec-state) 'listening))
+    ;; A stop without a start does nothing.
+    (codec-push-to-talk-stop)
+    (should (equal codec-test--commands '("start" "stop" "start")))))
+
+(ert-deftest codec-test-push-to-talk-capture ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (should (member "--no-autostart" (process-command codec--process)))
+      (should (eq (codec-state) 'stopped))
+      (should (equal (substring-no-properties (codec--mode-line))
+                     " Codec:ready"))
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (should (equal codec-test--commands '("start")))
+      (should (eq (codec-state) 'listening))
+      (codec-test--say "Run the tests.")
+      (should (codec-test--wait-for (lambda () codec-test--sent)))
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--commands '("stop" "say Run the tests." "start")))
+      (should (eq (codec-state) 'stopped))
+      (codec-push-to-talk-stop)
+      (should (equal (length codec-test--commands) 3)))))
+
+(ert-deftest codec-test-push-to-talk-arguments ()
+  (let ((codec-capture 'push-to-talk)
+        (codec-drop-phrases nil)
+        (codec-filler-words nil)
+        (codec-listener-extra-args '("--beam-size" "1")))
+    (should (equal (last (codec--listener-arguments) 3)
+                   '("--no-autostart" "--beam-size" "1"))))
+  (let ((codec-capture 'continuous))
+    (should-not (member "--no-autostart" (codec--listener-arguments)))))
+
+(ert-deftest codec-test-push-to-talk-turns-mode-on ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-push-to-talk-start))
+      (should codec-mode)
+      (should (equal codec-test--commands '("start")))
+      (should (codec-test--wait-for (lambda () codec--ready)))
+      (should (eq (codec-state) 'listening))
+      (codec-push-to-talk-stop)
+      (should (eq (codec-state) 'stopped))
+      ;; Mode off forgets a held pedal.
+      (codec-push-to-talk-start)
+      (codec-mode -1)
+      (should-not codec--push-to-talk)
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-stop)
+      (should-not codec-test--commands))))
+
+(ert-deftest codec-test-push-to-talk-stops-speech ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+    (codec-speak "A long summary.")
+    (should (eq (codec-state) 'speaking))
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (should-not (codec--speaking-p))
+    (should (equal codec-test--commands '("start" "unmute")))
+    (should (eq (codec-state) 'listening))))
+
+(ert-deftest codec-test-push-to-talk-keeps-mute ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-mute)
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (codec-push-to-talk-stop)
+    (should codec--muted)
+    (should (eq (codec-state) 'muted))
+    (should (equal codec-test--commands '("start" "stop" "start")))))
+
 ;;;; Listener command
 
 (ert-deftest codec-test-listener-arguments ()
@@ -1646,7 +1742,7 @@ STOP-REASON defaults to \"end_turn\"."
 ;;;; Mode line indicator
 
 (defconst codec-test--states
-  '(off starting listening muted held speaking error)
+  '(off starting listening muted stopped held speaking error)
   "Every value of `codec-state'.")
 
 (defmacro codec-test--with-state (state &rest body)
@@ -1681,7 +1777,7 @@ as nerd-icons does, and signals an error for other names."
 (ert-deftest codec-test-indicator-listening-p ()
   (should (codec-indicator-listening-p 'listening))
   (should (codec-indicator-listening-p 'held))
-  (dolist (state '(off starting muted speaking error))
+  (dolist (state '(off starting muted stopped speaking error))
     (should-not (codec-indicator-listening-p state)))
   (codec-test--with-state 'listening
     (should (codec-indicator-listening-p)))

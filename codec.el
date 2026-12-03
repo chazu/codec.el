@@ -52,7 +52,10 @@
 ;; `codec-mode'.  With more pedals, bind `codec-cancel' to discard
 ;; what is not sent yet, and `codec-push-to-talk-start' and
 ;; `codec-push-to-talk-stop' to the press and release of a pedal that
-;; sends a mouse button; see `codec-capture'.  codec can pause your
+;; sends a mouse button; see `codec-capture'.  Then set
+;; `codec-pedal-action' to capture, so that the toggle pedal only
+;; switches hands-free listening, and push-to-talk works at all
+;; times.  codec can pause your
 ;; music while it speaks; see `codec-media-pause-function'.
 ;;
 ;; See README.md for setup, the microphone permission on macOS, and
@@ -146,7 +149,8 @@ Run the listener with --help for the full list."
 `continuous' captures all the time while `codec-mode' is on.
 `push-to-talk' captures only while you hold a pedal down, from
 `codec-push-to-talk-start' to `codec-push-to-talk-stop'; `codec-mode'
-on only means ready.  A change takes effect when `codec-mode' starts."
+on only means ready.  A change takes effect when `codec-mode' starts;
+`codec-toggle-capture' switches hands-free listening while it is on."
   :type '(choice (const :tag "All the time" continuous)
                  (const :tag "While a pedal is held" push-to-talk)))
 
@@ -156,6 +160,16 @@ Emacs can lose the release event of the pedal.  Then codec stops the
 capture after this time, as `codec-push-to-talk-stop' does, and
 resumes the music.  nil means no limit."
   :type '(choice (const :tag "No limit" nil) number))
+
+(defcustom codec-pedal-action 'mode
+  "What `codec-pedal' toggles when codec does not speak.
+`mode' turns `codec-mode' on and off, which starts and stops the
+listener.  `capture' switches only hands-free listening, see
+`codec-toggle-capture': the listener stays loaded, so that
+`codec-push-to-talk-start' captures at once also while hands-free
+listening is off.  `capture' suits three pedals, `mode' one pedal."
+  :type '(choice (const :tag "Toggle codec-mode" mode)
+                 (const :tag "Toggle hands-free listening" capture)))
 
 (defcustom codec-spoken-open "<spoken>"
   "The tag that opens the spoken summary in a reply to a voice prompt."
@@ -335,6 +349,14 @@ as codec inserted it.")
   "The value of `codec-capture' when the listener started.")
 (defvar codec--capturing nil
   "Non-nil while codec has the listener capture the microphone.")
+(defvar codec--hands-free nil
+  "Non-nil while hands-free listening is on.
+Then the listener captures also while the push-to-talk pedal is up.
+`codec-capture' gives the value when `codec-mode' starts, and
+`codec-toggle-capture' changes it.")
+(defvar codec--hands-free-at-hold nil
+  "The value of `codec--hands-free' when the push-to-talk pedal went down.
+The listener goes back to this state on release.")
 (defvar codec--push-to-talk nil
   "Non-nil while the push-to-talk pedal is held down.")
 (defvar codec--push-to-talk-timer nil
@@ -372,6 +394,8 @@ it speaks.  Typed prompts get no speech.
 does that or toggles the mode.  \\[codec-cancel] discards what is not
 sent yet.  With `codec-capture' set to `push-to-talk', codec captures
 only from \\[codec-push-to-talk-start] to \\[codec-push-to-talk-stop].
+\\[codec-toggle-capture] switches hands-free listening on and off;
+see `codec-pedal-action'.
 
 For a foot pedal that sends S-<f12>:
 
@@ -527,7 +551,8 @@ does not listen."
   "Start the listener and choose the target."
   (codec--stop)
   (setq codec--capture codec-capture
-        codec--capturing (not (eq codec-capture 'push-to-talk)))
+        codec--hands-free (not (eq codec-capture 'push-to-talk))
+        codec--capturing codec--hands-free)
   (codec--set-target (codec--pick-target))
   (condition-case err
       (setq codec--process (codec--make-process))
@@ -557,6 +582,8 @@ does not listen."
         codec--muted-for-target nil
         codec--capture nil
         codec--capturing nil
+        codec--hands-free nil
+        codec--hands-free-at-hold nil
         codec--push-to-talk nil
         codec--error nil
         codec--last-error nil)
@@ -617,12 +644,17 @@ Turn on `codec-mode' first if it is off, and stop the speech if codec
 speaks.  A call while the pedal is held does nothing.  Bind this to
 the down event of a pedal that sends a mouse button, since only a
 mouse button tells Emacs when it is released; the mouse EVENT is
-ignored.  See `codec-capture'."
+ignored.  See `codec-capture'.  With `codec-pedal-action' `capture',
+a start that turns `codec-mode' on leaves hands-free listening off."
   (interactive)
   (unless codec--push-to-talk
     (unless codec-mode
-      (codec-mode 1))
+      (let ((codec-capture (if (eq codec-pedal-action 'capture)
+                               'push-to-talk
+                             codec-capture)))
+        (codec-mode 1)))
     (setq codec--push-to-talk t
+          codec--hands-free-at-hold codec--hands-free
           codec--capturing t)
     (codec--push-to-talk-cancel-timer)
     (when (and (numberp codec-push-to-talk-max-hold)
@@ -640,17 +672,21 @@ ignored.  See `codec-capture'."
 (defun codec-push-to-talk-stop (&optional _event)
   "Stop the capture that `codec-push-to-talk-start' started.
 The listener sends all you said while the pedal was held as one
-utterance.  With `codec-capture' `continuous', it captures again at
-once.  A call without a start does nothing.  Bind this to the click
-and drag events of the mouse button that the pedal sends; the mouse
-EVENT is ignored."
+utterance, and goes back to its capture state from before the hold.
+If hands-free listening is on now, it captures again at once; see
+`codec-toggle-capture'.  A call without a start does nothing.  Bind
+this to the click and drag events of the mouse button that the pedal
+sends; the mouse EVENT is ignored."
   (interactive)
   (codec--push-to-talk-cancel-timer)
   (when codec--push-to-talk
     (setq codec--push-to-talk nil)
     (codec--send "release")
-    (when (eq codec--capture 'push-to-talk)
-      (setq codec--capturing nil))
+    ;; The listener restored its state from before the hold.  Apply a
+    ;; switch of hands-free listening during the hold now.
+    (unless (eq codec--hands-free codec--hands-free-at-hold)
+      (codec--send (if codec--hands-free "start" "stop")))
+    (setq codec--capturing codec--hands-free)
     (force-mode-line-update t))
   ;; Always, so that a stop clears a hold fully.
   (codec--media-release 'capturing))
@@ -1420,13 +1456,37 @@ the previous call of COMMAND."
 (defun codec-pedal ()
   "Stop the speech if codec speaks, else toggle `codec-mode'.
 Bind this to a foot pedal: one press interrupts the agent's summary
-and lets you speak at once.  A repeat within
-`codec-pedal-repeat-guard' does nothing."
+and lets you speak at once.  With `codec-pedal-action' `capture', a
+press toggles hands-free listening in place of `codec-mode'; see
+`codec-toggle-capture'.  A repeat within `codec-pedal-repeat-guard'
+does nothing."
   (interactive)
   (unless (codec--pedal-repeat-p 'codec-pedal)
-    (if (codec--speaking-p)
-        (codec-stop-speaking)
-      (codec-mode 'toggle))))
+    (cond ((codec--speaking-p) (codec-stop-speaking))
+          ((eq codec-pedal-action 'capture) (codec-toggle-capture))
+          (t (codec-mode 'toggle)))))
+
+(defun codec-toggle-capture ()
+  "Switch hands-free listening on or off.
+If `codec-mode' is off, or its listener stopped, turn it on with
+hands-free listening on.  Else stop or start the capture; the
+listener stays loaded, so that `codec-push-to-talk-start' captures
+at once.  While the push-to-talk pedal is held, only note the new
+state, since a stop would end the hold; `codec-push-to-talk-stop'
+applies it."
+  (interactive)
+  (if (not (and codec-mode (process-live-p codec--process)))
+      (let ((codec-capture 'continuous))
+        (codec-mode 1))
+    (setq codec--hands-free (not codec--hands-free))
+    (unless codec--push-to-talk
+      (setq codec--capturing codec--hands-free)
+      (codec--send (if codec--hands-free "start" "stop")))
+    (force-mode-line-update t))
+  ;; Keep the message of a start that failed or has no target.
+  (unless (or codec--error codec--muted-for-target)
+    (message "codec: hands-free listening %s"
+             (if codec--hands-free "on" "off"))))
 
 (defun codec--run-tts (start)
   "Make the speech process with START, a function, and make it current.
@@ -1924,7 +1984,7 @@ The device and compute type are absent from older listeners."
     ;; No capture without a listener: forget a held pedal.
     (codec--push-to-talk-cancel-timer)
     (setq codec--push-to-talk nil
-          codec--capturing (not (eq codec--capture 'push-to-talk)))
+          codec--capturing codec--hands-free)
     (codec--media-release 'capturing)
     (message "codec: the listener stopped: %s (see %s)"
              codec--error codec-log-buffer)

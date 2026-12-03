@@ -67,7 +67,8 @@ speaker ◄─ say or Piper ◄─ <spoken> summary ◄─────┘
   :after agent-shell
   :commands (codec-mode codec-pedal codec-stop-speaking codec-set-target
              codec-mute codec-unmute codec-indicator-mode codec-cancel
-             codec-push-to-talk-start codec-push-to-talk-stop)
+             codec-push-to-talk-start codec-push-to-talk-stop
+             codec-toggle-capture)
   :init
   ;; A USB foot pedal that sends S-<f12>:
   (keymap-global-set "S-<f12>" #'codec-pedal)
@@ -123,7 +124,8 @@ not in the list at all, your Emacs build may lack
 | Command            | What it does                                                  |
 |--------------------|---------------------------------------------------------------|
 | `codec-mode`       | Toggle voice input. Starts or stops the listener.             |
-| `codec-pedal`      | Stop the speech if codec speaks; else toggle `codec-mode`.    |
+| `codec-pedal`      | Stop the speech if codec speaks; else toggle `codec-mode` (or hands-free listening, see `codec-pedal-action`). |
+| `codec-toggle-capture` | Turn hands-free listening on or off. The listener stays loaded. |
 | `codec-cancel`     | Discard the held prompt and the queued utterances, as "scratch that" does. |
 | `codec-push-to-talk-start` | Capture the microphone while the pedal is held. Turns `codec-mode` on if it is off. |
 | `codec-push-to-talk-stop`  | Stop the capture and send what you said as one message. |
@@ -169,13 +171,16 @@ Then bind them:
 (keymap-global-set "<mouse-2>" #'codec-push-to-talk-stop)
 (keymap-global-set "<drag-mouse-2>" #'codec-push-to-talk-stop)
 (keymap-global-set "S-<f12>" #'codec-pedal)
+(setopt codec-pedal-action 'capture)
 ```
 
 - The left pedal discards what codec did not send yet, as "scratch
   that" does. With nothing to discard, it shows `codec: nothing to
   cancel`.
 - Hold the center pedal to talk. Release it to send what you said.
-- The right pedal is `codec-pedal`.
+- The right pedal is `codec-pedal`. With `codec-pedal-action` set to
+  `capture`, it turns hands-free listening on and off. It does not stop
+  the listener.
 
 The center pedal is a mouse button because Emacs gets no event when a
 keyboard key is released. A middle click gives `down-mouse-2` on press
@@ -191,19 +196,46 @@ does not get to Emacs on macOS.
   on such text, Emacs uses that binding and not codec. Keep the
   pointer on plain text.
 - When `codec-mode` is off, the first press also loads the model.
-  This takes a few seconds, and codec loses the speech in that time.
+  This takes 1 to 2 seconds, and codec loses the speech in that time.
 
 While you hold the center pedal, codec sends nothing, also when you
 stop to think. When you release the pedal, codec sends all you said
 during the hold as one message. A hold longer than 5 minutes is cut
 into parts.
 
-By default (`codec-capture` is `continuous`), codec listens all the
-time, also when the pedal is up. Set `codec-capture` to `push-to-talk`
-to capture only while you hold the pedal. Then `codec-mode` on means
-ready: the mode line shows `Codec:ready` until you press the pedal. A
-press of the center pedal turns `codec-mode` on if it is off, and stops
-the speech if codec speaks.
+We recommend `codec-pedal-action` `capture` for three pedals. Then
+the center pedal works at all times:
+
+- The right pedal turns hands-free listening on and off. When it is
+  off, `codec-mode` stays on and the model stays loaded. The mode line
+  shows `Codec:ready`.
+- A press of the center pedal captures at once, also when hands-free
+  listening is off. The release sends what you said and puts codec
+  back in the state from before the press: listening if hands-free
+  listening is on, ready if it is off.
+- A press of the right pedal while you hold the center pedal does not
+  stop the capture. The release applies the new state.
+- If `codec-mode` is off, a press of the center pedal turns it on with
+  hands-free listening off. A press of the right pedal turns it on
+  with hands-free listening on.
+
+The first press after Emacs starts still loads the model (1 to 2
+seconds), unless you turned `codec-mode` on before. To load it at
+start with hands-free listening off, set `codec-capture` to
+`push-to-talk` and put `(codec-mode 1)` in your init file.
+
+With the default `codec-pedal-action` `mode`, the right pedal turns
+`codec-mode` on and off. This suits a single pedal. Then the center
+pedal must first start `codec-mode` when it is off, and after the
+release codec listens hands-free (with `codec-capture` `continuous`).
+
+`codec-capture` sets the hands-free state when `codec-mode` starts.
+By default (`continuous`), codec listens all the time, also when the
+pedal is up. Set `codec-capture` to `push-to-talk` to start with
+hands-free listening off. Then `codec-mode` on means ready: the mode
+line shows `Codec:ready` until you press the pedal. A press of the
+center pedal turns `codec-mode` on if it is off, and stops the speech
+if codec speaks.
 
 Sometimes Emacs does not get the release of the center pedal. Then
 codec stops the capture after `codec-push-to-talk-max-hold` seconds
@@ -283,7 +315,7 @@ talking. Set `codec-send-trigger` to `phrase`, or run
 | `Codec:…`     | starting: loading the model |
 | `Codec:on`    | listening |
 | `Codec:muted` | muted     |
-| `Codec:ready` | ready, but not capturing: `codec-capture` is `push-to-talk` and the pedal is up |
+| `Codec:ready` | ready, but not capturing: hands-free listening is off and the pedal is up |
 | `Codec:held`  | holding a prompt; the next utterance (or "send it" in `phrase` mode) sends it |
 | `Codec:speaking` | speaking a summary; the listener is muted |
 | `Codec:err`   | the listener stopped; see `*codec-listener-log*` |
@@ -351,7 +383,8 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-device`              | `auto`          | `auto`, `mps`, `cpu`, or another CTranslate2 device. |
 | `codec-compute-type`        | `auto`          | `auto`, or a CTranslate2 compute type such as `int8`. |
 | `codec-silence-ms`          | `900`           | Silence that ends an utterance. |
-| `codec-capture`             | `continuous`    | `continuous`, or `push-to-talk` to capture only while the pedal is held. See [Three pedals](#three-pedals). |
+| `codec-capture`             | `continuous`    | `continuous`, or `push-to-talk` to start with hands-free listening off and capture only while the pedal is held. See [Three pedals](#three-pedals). |
+| `codec-pedal-action`        | `mode`          | What `codec-pedal` toggles: `mode` turns `codec-mode` on and off, `capture` only hands-free listening. Use `capture` with three pedals. See [Three pedals](#three-pedals). |
 | `codec-push-to-talk-max-hold` | `60`          | Seconds after which codec stops a push-to-talk capture, if Emacs lost the pedal release; `nil` means no limit. |
 | `codec-pedal-repeat-guard`  | `300`           | Milliseconds in which `codec-pedal` and `codec-cancel` ignore a repeat; `nil` acts on each call. |
 | `codec-drop-phrases`        | `nil`           | Transcripts to drop, besides the built-in list. |
@@ -627,6 +660,12 @@ the listener is stopped again after `release`. An utterance in
 progress when `hold` comes becomes the start of the held one. `stop`
 or `mute` during a hold ends the hold. A `release` without a hold, or
 a second `hold`, does nothing.
+
+`codec-toggle-capture` sends `stop` or `start` for hands-free
+listening. During a hold it sends nothing, since `stop` would end the
+hold: after `release`, it sends `start` or `stop` if you switched
+hands-free listening during the hold. After `stop`, `unmute` does not
+start the capture again.
 
 **Stderr** has the logs.
 

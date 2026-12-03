@@ -79,6 +79,7 @@
          (codec-after-send-functions nil)
          (codec-pedal-repeat-guard nil)
          (codec-capture 'continuous)
+         (codec-pedal-action 'mode)
          (codec-push-to-talk-max-hold nil)
          (codec--push-to-talk-timer nil)
          (codec-media-pause-function nil)
@@ -1759,6 +1760,308 @@ STOP-REASON defaults to \"end_turn\"."
     (should codec--muted)
     (should (eq (codec-state) 'muted))
     (should (equal codec-test--commands '("release" "hold")))))
+
+;;;; Hands-free listening
+
+(defvar codec-test--listener-states nil
+  "The state events of the listener, newest first.")
+
+(defun codec-test--note-listener-state (event)
+  "Note the state in the listener EVENT, if it is a state event."
+  (let ((type (plist-get event :type)))
+    (when (member type '("listening" "muted" "stopped"))
+      (push type codec-test--listener-states))))
+
+(defmacro codec-test--with-listener-states (&rest body)
+  "Run BODY and note the listener's state events."
+  (declare (indent 0) (debug t))
+  `(let ((codec-test--listener-states nil))
+     (advice-add 'codec--handle-event :before
+                 #'codec-test--note-listener-state)
+     (unwind-protect
+         (progn ,@body)
+       (advice-remove 'codec--handle-event
+                      #'codec-test--note-listener-state))))
+
+(ert-deftest codec-test-pedal-action-default ()
+  (should (eq (default-value 'codec-pedal-action) 'mode)))
+
+(ert-deftest codec-test-pedal-mode-action-ignores-hands-free ()
+  (codec-test--with-env
+    (with-current-buffer (codec-test--shell "*agent-shell a*")
+      (codec-push-to-talk-start))
+    ;; As before: the mode starts with `codec-capture'.
+    (should-not (member "--no-autostart" (process-command codec--process)))
+    (should (codec-test--wait-for (lambda () codec--ready)))
+    (codec-push-to-talk-stop)
+    (should (eq (codec-state) 'listening))
+    (codec-pedal)
+    (should-not codec-mode)))
+
+(ert-deftest codec-test-pedal-capture-toggles-hands-free ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture))
+      ;; Mode off: turn it on, with hands-free listening on.
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-pedal))
+      (should codec-mode)
+      (should (member "codec: hands-free listening on" codec-test--messages))
+      (should-not (member "--no-autostart" (process-command codec--process)))
+      (should (codec-test--wait-for (lambda () codec--ready)))
+      (should (eq (codec-state) 'listening))
+      (let ((process codec--process))
+        ;; On and listening: stop the capture, keep the listener.
+        (setq codec-test--commands nil)
+        (codec-pedal)
+        (should codec-mode)
+        (should (equal codec-test--commands '("stop")))
+        (should (eq (codec-state) 'stopped))
+        (should (equal (substring-no-properties (codec--mode-line))
+                       " Codec:ready"))
+        (should (equal (car codec-test--messages)
+                       "codec: hands-free listening off"))
+        (should (eq codec--process process))
+        (should (process-live-p process))
+        ;; On and stopped: start the capture.
+        (codec-pedal)
+        (should (equal codec-test--commands '("start" "stop")))
+        (should (eq (codec-state) 'listening))
+        (should (equal (car codec-test--messages)
+                       "codec: hands-free listening on"))
+        (should (eq codec--process process))
+        (should (process-live-p process))))))
+
+(ert-deftest codec-test-pedal-capture-stops-speech ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture))
+      (codec-test--start (codec-test--shell "*agent-shell a*"))
+      (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+      (codec-speak "Hi.")
+      (codec-pedal)
+      (should-not (codec--speaking-p))
+      (should codec--hands-free)
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-pedal-capture-repeat-guard ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture)
+          (codec-pedal-repeat-guard 300))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-pedal)
+        (should (codec-test--wait-for (lambda () codec--ready)))
+        ;; A held key: the repeat changes nothing.
+        (setq codec-test--commands nil)
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.2))
+        (codec-pedal)
+        (should codec--hands-free)
+        (should-not codec-test--commands)
+        ;; After the guard time, a press counts.
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.5))
+        (codec-pedal)
+        (should-not codec--hands-free)
+        (should (equal codec-test--commands '("stop")))))))
+
+(ert-deftest codec-test-toggle-capture-command ()
+  (codec-test--with-env
+    (let ((codec-pedal-repeat-guard 300))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-toggle-capture))
+      (should codec-mode)
+      (should (codec-test--wait-for (lambda () codec--ready)))
+      (should (eq (codec-state) 'listening))
+      ;; No repeat guard: two quick calls switch twice.
+      (setq codec-test--commands nil)
+      (codec-toggle-capture)
+      (codec-toggle-capture)
+      (should (equal codec-test--commands '("start" "stop")))
+      (should (eq (codec-state) 'listening))
+      ;; A listener that stopped is started again.
+      (codec-toggle-capture)
+      (should (eq (codec-state) 'stopped))
+      (let ((process codec--process))
+        (delete-process process)
+        (should (codec-test--wait-for (lambda () codec--error)))
+        (codec-toggle-capture)
+        (should-not (eq codec--process process))
+        (should (codec-test--wait-for (lambda () codec--ready)))
+        (should (eq (codec-state) 'listening))))))
+
+(ert-deftest codec-test-toggle-capture-keeps-mute ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-mute)
+    (codec-toggle-capture)
+    (should (eq (codec-state) 'muted))
+    (codec-unmute)
+    (should (eq (codec-state) 'stopped))
+    (codec-toggle-capture)
+    (codec-mute)
+    (should (eq (codec-state) 'muted))
+    (codec-unmute)
+    (should (eq (codec-state) 'listening))))
+
+(ert-deftest codec-test-push-to-talk-hands-free-off ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-toggle-capture)
+    (should (eq (codec-state) 'stopped))
+    (codec-test--with-media t
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (should (equal codec-test--commands '("hold")))
+      (should (eq (codec-state) 'listening))
+      (should (equal codec-test--media '(pause)))
+      (codec-test--say "Run the tests.")
+      (should (codec-test--wait-for (lambda () codec-test--sent)))
+      (codec-push-to-talk-stop)
+      ;; Back to the state before the press: not capturing.
+      (should (equal codec-test--commands
+                     '("release" "say Run the tests." "hold")))
+      (should (eq (codec-state) 'stopped))
+      (should (equal codec-test--media '(resume pause))))))
+
+(ert-deftest codec-test-push-to-talk-hands-free-on ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk))
+      (codec-test--start (codec-test--shell "*agent-shell a*"))
+      (should (eq (codec-state) 'stopped))
+      (codec-toggle-capture)
+      (should (eq (codec-state) 'listening))
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (codec-push-to-talk-stop)
+      ;; Hands-free is on now, so the capture goes on.
+      (should (equal codec-test--commands '("release" "hold")))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-push-to-talk-capture-action-from-mode-off ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-push-to-talk-start))
+      (should codec-mode)
+      (should (member "--no-autostart" (process-command codec--process)))
+      (should (equal codec-test--commands '("hold")))
+      (should (codec-test--wait-for (lambda () codec--ready)))
+      (should (eq (codec-state) 'listening))
+      (codec-push-to-talk-stop)
+      (should codec-mode)
+      (should-not codec--hands-free)
+      (should (eq (codec-state) 'stopped))
+      ;; The toggle pedal now turns hands-free listening on.
+      (setq codec-test--commands nil)
+      (codec-pedal)
+      (should (equal codec-test--commands '("start")))
+      (should (eq (codec-state) 'listening)))))
+
+(ert-deftest codec-test-push-to-talk-from-mode-off-reply-is-spoken ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+      (codec-test--with-media t
+        (codec-test--with-listener-states
+          ;; The center pedal turns codec on.
+          (with-current-buffer shell
+            (codec-push-to-talk-start))
+          (should (codec-test--wait-for (lambda () codec--ready)))
+          (codec-push-to-talk-stop)
+          (should (eq (codec-state) 'stopped))
+          (should (equal codec-test--media '(resume pause)))
+          ;; The transcript comes after the release.
+          (codec-test--say "What happened?")
+          (should (codec-test--wait-for
+                   (lambda () (codec-test--sent-texts))))
+          (should codec--voice-turn)
+          (should (eq (codec-state) 'stopped))
+          ;; The reply is spoken, with the music paused.
+          (setq codec-test--media nil
+                codec-test--commands nil)
+          (codec-test--fire-reply shell '("<spoken>Tests pass.</spoken>"))
+          (should (codec--speaking-p))
+          (should (equal (codec-test--speech) "Tests pass."))
+          (should (eq (codec-state) 'speaking))
+          (should (equal codec-test--media '(pause)))
+          (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+          (should (equal (codec-test--tts-runs) '(("Tests pass."))))
+          (should (equal codec-test--media '(resume pause)))
+          ;; After the speech codec still does not listen.
+          (should (equal codec-test--commands '("unmute" "mute")))
+          (should-not codec--capturing)
+          (should (eq (codec-state) 'stopped))
+          (should (equal (substring-no-properties (codec--mode-line))
+                         " Codec:ready"))
+          (should (codec-test--wait-for
+                   (lambda () (equal (seq-take codec-test--listener-states 2)
+                                     '("stopped" "muted"))))))))))
+
+(ert-deftest codec-test-pedal-during-push-to-talk ()
+  (codec-test--with-env
+    (let ((codec-pedal-action 'capture))
+      (codec-test--start (codec-test--shell "*agent-shell a*"))
+      (codec-test--with-listener-states
+        ;; Hands-free on: a press during the hold keeps the capture,
+        ;; since a stop would end the hold.
+        (setq codec-test--commands nil)
+        (codec-push-to-talk-start)
+        (codec-pedal)
+        (should (equal codec-test--commands '("hold")))
+        (should-not codec--hands-free)
+        (should codec--capturing)
+        (should (eq (codec-state) 'listening))
+        ;; The release applies the switch.
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--commands '("stop" "release" "hold")))
+        (should (eq (codec-state) 'stopped))
+        (codec-test--idle 0.1)
+        (should (equal (car codec-test--listener-states) "stopped"))
+        ;; Hands-free off: the release starts hands-free listening.
+        (setq codec-test--commands nil
+              codec-test--listener-states nil)
+        (codec-push-to-talk-start)
+        (codec-pedal)
+        (should (equal codec-test--commands '("hold")))
+        (should (eq (codec-state) 'listening))
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--commands '("start" "release" "hold")))
+        (should (eq (codec-state) 'listening))
+        (codec-test--idle 0.1)
+        ;; The release went back to stopped, the start to listening.
+        (should (equal codec-test--listener-states
+                       '("listening" "stopped" "listening")))
+        ;; Two presses during a hold send nothing more.
+        (setq codec-test--commands nil)
+        (codec-push-to-talk-start)
+        (codec-pedal)
+        (codec-pedal)
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--commands '("release" "hold")))
+        (should (eq (codec-state) 'listening))))))
+
+(ert-deftest codec-test-speech-unmute-keeps-hands-free-off ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-toggle-capture)
+    ;; Let the listener's answer to the stop come in first.
+    (codec-test--idle 0.1)
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-test--with-media t
+      (codec-test--with-listener-states
+        (setq codec-test--commands nil)
+        (codec-speak "Hi.")
+        (should (eq (codec-state) 'speaking))
+        (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+        ;; The unmute after the speech starts no capture.
+        (should (equal codec-test--commands '("unmute" "mute")))
+        (should-not codec--capturing)
+        (should (eq (codec-state) 'stopped))
+        ;; The listener itself stays stopped.
+        (should (codec-test--wait-for
+                 (lambda () (equal codec-test--listener-states
+                                   '("stopped" "muted")))))
+        (should (equal codec-test--media '(resume pause)))))))
 
 ;;;; Music
 

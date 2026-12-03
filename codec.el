@@ -149,7 +149,8 @@ Run the listener with --help for the full list."
 `continuous' captures all the time while `codec-mode' is on.
 `push-to-talk' captures only while you hold a pedal down, from
 `codec-push-to-talk-start' to `codec-push-to-talk-stop'; `codec-mode'
-on only means ready.  A change takes effect when `codec-mode' starts."
+on only means ready.  A change takes effect when `codec-mode' starts;
+`codec-toggle-capture' switches hands-free listening while it is on."
   :type '(choice (const :tag "All the time" continuous)
                  (const :tag "While a pedal is held" push-to-talk)))
 

@@ -77,6 +77,17 @@
          (codec-send-trigger 'silence)
          (codec-send-phrases '("send it"))
          (codec-after-send-functions nil)
+         (codec-pedal-repeat-guard nil)
+         (codec-capture 'continuous)
+         (codec-media-pause-function nil)
+         (codec-media-resume-function nil)
+         (codec-media-pause-for '(speaking capturing))
+         (codec-media-spotify-program
+          (expand-file-name "fake-osascript.sh" codec-test--directory))
+         (codec--media-reasons nil)
+         (codec--media-paused nil)
+         (codec--media-error-shown nil)
+         (codec--pedal-times nil)
          (codec-test--commands nil)
          (codec-test--tts-log (make-temp-file "codec-tts-log"))
          (codec-tts-backend 'say)
@@ -658,6 +669,47 @@
       (codec--handle-utterance "Run the tests.")
       (should (equal (codec-test--sent-texts)
                      (list (codec-wrap-transcript "Run the tests.")))))))
+
+(ert-deftest codec-test-cancel-command-discards-held ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "Delete the build, hold please.")
+      (should (eq (codec-state) 'held))
+      (codec-cancel)
+      (should (equal (car codec-test--messages) "codec: discarded"))
+      (should (equal (with-current-buffer shell (buffer-string)) ""))
+      (should-not codec--held)
+      (should (eq (codec-state) 'listening))
+      (should-not (codec-test--sent-texts)))))
+
+(ert-deftest codec-test-cancel-command-discards-queue ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (setq codec-test--busy t)
+      (codec--handle-utterance "Delete the build directory.")
+      (should codec--queue)
+      (should codec--flush-timer)
+      (codec-cancel)
+      (should-not codec--queue)
+      (should-not codec--flush-timer)
+      (should (equal (car codec-test--messages) "codec: discarded"))
+      (setq codec-test--busy nil)
+      (codec-test--fire shell 'turn-complete)
+      (accept-process-output nil 0.1)
+      (should-not codec-test--sent))))
+
+(ert-deftest codec-test-cancel-command-nothing-to-cancel ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-cancel)
+    (should (equal (car codec-test--messages) "codec: nothing to cancel"))
+    ;; It works with `codec-mode' off too.
+    (codec-mode -1)
+    (setq codec-test--messages nil)
+    (codec-cancel)
+    (should (equal codec-test--messages '("codec: nothing to cancel")))))
 
 (ert-deftest codec-test-held-send-while-busy-queues ()
   (codec-test--with-env
@@ -1481,6 +1533,334 @@ STOP-REASON defaults to \"end_turn\"."
         (codec-stop-speaking)
         (should-not (file-exists-p wav))))))
 
+(ert-deftest codec-test-pedal-repeat-guard-default ()
+  (should (equal (default-value 'codec-pedal-repeat-guard) 300)))
+
+(ert-deftest codec-test-pedal-repeat-guard ()
+  (codec-test--with-env
+    (let ((codec-pedal-repeat-guard 300))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        ;; A held key: the second call is a repeat and toggles nothing.
+        (codec-pedal)
+        (codec-pedal)
+        (should codec-mode)
+        ;; Each repeat starts the time again.
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.2))
+        (codec-pedal)
+        (should codec-mode)
+        ;; After the guard time, a press counts.
+        (setf (alist-get 'codec-pedal codec--pedal-times)
+              (- (float-time) 0.5))
+        (codec-pedal)
+        (should-not codec-mode)
+        ;; The cancel pedal has its own time.
+        (codec-cancel)
+        (should (equal (car codec-test--messages) "codec: nothing to cancel"))
+        (setq codec-test--messages nil)
+        (codec-cancel)
+        (should-not codec-test--messages)))))
+
+(ert-deftest codec-test-pedal-repeat-guard-off ()
+  (codec-test--with-env
+    (let ((codec-pedal-repeat-guard nil))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-pedal)
+        (should codec-mode)
+        (codec-pedal)
+        (should-not codec-mode)))))
+
+;;;; Push-to-talk
+
+(ert-deftest codec-test-push-to-talk-continuous ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (should-not (member "--no-autostart" (process-command codec--process)))
+    (should (eq (codec-state) 'listening))
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (should (equal codec-test--commands '("start")))
+    (should (eq (codec-state) 'listening))
+    ;; A repeat of the start sends nothing.
+    (codec-push-to-talk-start)
+    (should (equal codec-test--commands '("start")))
+    ;; The stop ends the utterance, and capture goes on.
+    (codec-push-to-talk-stop)
+    (should (equal codec-test--commands '("start" "stop" "start")))
+    (should (eq (codec-state) 'listening))
+    ;; A stop without a start does nothing.
+    (codec-push-to-talk-stop)
+    (should (equal codec-test--commands '("start" "stop" "start")))))
+
+(ert-deftest codec-test-push-to-talk-capture ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (should (member "--no-autostart" (process-command codec--process)))
+      (should (eq (codec-state) 'stopped))
+      (should (equal (substring-no-properties (codec--mode-line))
+                     " Codec:ready"))
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (should (equal codec-test--commands '("start")))
+      (should (eq (codec-state) 'listening))
+      (codec-test--say "Run the tests.")
+      (should (codec-test--wait-for (lambda () codec-test--sent)))
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--commands '("stop" "say Run the tests." "start")))
+      (should (eq (codec-state) 'stopped))
+      (codec-push-to-talk-stop)
+      (should (equal (length codec-test--commands) 3)))))
+
+(ert-deftest codec-test-push-to-talk-arguments ()
+  (let ((codec-capture 'push-to-talk)
+        (codec-drop-phrases nil)
+        (codec-filler-words nil)
+        (codec-listener-extra-args '("--beam-size" "1")))
+    (should (equal (last (codec--listener-arguments) 3)
+                   '("--no-autostart" "--beam-size" "1"))))
+  (let ((codec-capture 'continuous))
+    (should-not (member "--no-autostart" (codec--listener-arguments)))))
+
+(ert-deftest codec-test-push-to-talk-turns-mode-on ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk))
+      (with-current-buffer (codec-test--shell "*agent-shell a*")
+        (codec-push-to-talk-start))
+      (should codec-mode)
+      (should (equal codec-test--commands '("start")))
+      (should (codec-test--wait-for (lambda () codec--ready)))
+      (should (eq (codec-state) 'listening))
+      (codec-push-to-talk-stop)
+      (should (eq (codec-state) 'stopped))
+      ;; Mode off forgets a held pedal.
+      (codec-push-to-talk-start)
+      (codec-mode -1)
+      (should-not codec--push-to-talk)
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-stop)
+      (should-not codec-test--commands))))
+
+(ert-deftest codec-test-push-to-talk-stops-speech ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+    (codec-speak "A long summary.")
+    (should (eq (codec-state) 'speaking))
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (should-not (codec--speaking-p))
+    (should (equal codec-test--commands '("start" "unmute")))
+    (should (eq (codec-state) 'listening))))
+
+(ert-deftest codec-test-push-to-talk-keeps-mute ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-mute)
+    (setq codec-test--commands nil)
+    (codec-push-to-talk-start)
+    (codec-push-to-talk-stop)
+    (should codec--muted)
+    (should (eq (codec-state) 'muted))
+    (should (equal codec-test--commands '("start" "stop" "start")))))
+
+;;;; Music
+
+(defvar codec-test--media nil "The calls of the music stubs, newest first.")
+
+(defmacro codec-test--with-media (playing &rest body)
+  "Run BODY with stub music functions; the pause returns PLAYING.
+The stubs record their calls in `codec-test--media'."
+  (declare (indent 1) (debug t))
+  `(let ((codec-test--media nil)
+         (codec-media-pause-function
+          (lambda () (push 'pause codec-test--media) ,playing))
+         (codec-media-resume-function
+          (lambda () (push 'resume codec-test--media))))
+     ,@body))
+
+(ert-deftest codec-test-media-defaults ()
+  (should-not (default-value 'codec-media-pause-function))
+  (should-not (default-value 'codec-media-resume-function))
+  (should (equal (default-value 'codec-media-pause-for)
+                 '(speaking capturing))))
+
+(ert-deftest codec-test-media-pause-while-speaking ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-test--with-media t
+      (codec-speak "Hi.")
+      (should (equal codec-test--media '(pause)))
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      (should (equal codec-test--media '(resume pause)))
+      ;; A new speech that interrupts the old one pauses nothing more.
+      (setq codec-test--media nil)
+      (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+      (codec-speak "One.")
+      (codec-speak "Two.")
+      (should (equal codec-test--media '(pause)))
+      (codec-stop-speaking)
+      (should (equal codec-test--media '(resume pause))))))
+
+(ert-deftest codec-test-media-not-playing-is-not-resumed ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-test--with-media nil
+      (codec-speak "Hi.")
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      (should (equal codec-test--media '(pause)))
+      (setq codec-test--media nil)
+      (codec-push-to-talk-start)
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--media '(pause))))))
+
+(ert-deftest codec-test-media-pause-while-capturing ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (codec-push-to-talk-start)
+      (should (equal codec-test--media '(pause)))
+      (codec-push-to-talk-start)
+      (should (equal codec-test--media '(pause)))
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--media '(resume pause)))
+      ;; Mode off while the pedal is held resumes the music.
+      (setq codec-test--media nil)
+      (codec-push-to-talk-start)
+      (codec-mode -1)
+      (should (equal codec-test--media '(resume pause))))))
+
+(ert-deftest codec-test-media-overlapping-reasons ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-test--with-media t
+      ;; Speech starts and ends while the pedal is held.
+      (codec-push-to-talk-start)
+      (codec-speak "Hi.")
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      (should (equal codec-test--media '(pause)))
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--media '(resume pause)))
+      ;; The pedal barges in while codec speaks.
+      (setq codec-test--media nil)
+      (setenv "CODEC_FAKE_TTS_SLEEP" "10")
+      (codec-speak "A long summary.")
+      (codec-push-to-talk-start)
+      (should-not (codec--speaking-p))
+      (should (equal codec-test--media '(pause)))
+      (codec-push-to-talk-stop)
+      (should (equal codec-test--media '(resume pause))))))
+
+(ert-deftest codec-test-media-pause-for-filters-reasons ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-test--with-media t
+      (let ((codec-media-pause-for '(capturing)))
+        (codec-speak "Hi.")
+        (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+        (should-not codec-test--media)
+        (codec-push-to-talk-start)
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--media '(resume pause)))))))
+
+(ert-deftest codec-test-media-nil-functions ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (codec-speak "Hi.")
+    (should (codec--speaking-p))
+    (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+    (codec-push-to-talk-start)
+    (codec-push-to-talk-stop)
+    ;; A pause function without a resume function.
+    (let* ((paused 0)
+           (codec-media-pause-function (lambda () (cl-incf paused) t)))
+      (codec-push-to-talk-start)
+      (codec-push-to-talk-stop)
+      (should (= paused 1)))
+    (should-not codec--media-reasons)))
+
+(ert-deftest codec-test-media-error-does-not-break-speech ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (setenv "CODEC_FAKE_TTS_SLEEP" "0.1")
+    (let ((codec-media-pause-function (lambda () (error "Spotify is gone")))
+          (codec-media-resume-function (lambda () (error "Not called"))))
+      (codec-speak "Hi.")
+      (should (codec--speaking-p))
+      (should (equal (codec-test--speech) "Hi."))
+      (should (equal (car codec-test--messages)
+                     "codec: cannot pause the music: Spotify is gone"))
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      ;; It did not pause, so there is nothing to resume.
+      (should-not codec--media-paused)
+      ;; The second error goes only to the log.
+      (setq codec-test--messages nil)
+      (codec-push-to-talk-start)
+      (should codec--push-to-talk)
+      (codec-push-to-talk-stop)
+      (should-not (seq-some (lambda (m) (string-match-p "music" m))
+                            codec-test--messages))
+      (with-current-buffer codec-log-buffer
+        (should (string-match-p "cannot pause the music: Spotify is gone"
+                                (buffer-string)))))
+    ;; An error in the resume function is caught too.
+    (let ((codec-media-pause-function (lambda () t))
+          (codec-media-resume-function (lambda () (error "No resume"))))
+      (codec-push-to-talk-start)
+      (codec-push-to-talk-stop)
+      (should-not codec--media-paused)
+      (with-current-buffer codec-log-buffer
+        (should (string-match-p "cannot resume the music: No resume"
+                                (buffer-string)))))))
+
+(defun codec-test--osascript-runs (log)
+  "Return the runs of test/fake-osascript.sh in LOG, as argument lists."
+  (with-temp-buffer
+    (insert-file-contents log)
+    (mapcar (lambda (line) (split-string line "|" t))
+            (split-string (buffer-string) "\n" t))))
+
+(ert-deftest codec-test-media-spotify ()
+  (codec-test--with-env
+    (let ((log (make-temp-file "codec-osascript-log")))
+      (unwind-protect
+          (progn
+            (setenv "CODEC_FAKE_OSASCRIPT_LOG" log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (should (codec-media-spotify-pause))
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "")
+            (should-not (codec-media-spotify-pause))
+            (should-not (codec-media-spotify-resume))
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 3))
+              (let ((pause (string-join (car runs) "\n")))
+                (should (string-match-p "tell application \"Spotify\"" pause))
+                (should (string-match-p "if it is running then" pause))
+                (should (string-match-p "if player state is playing then"
+                                        pause))
+                (should (equal (seq-filter (lambda (a) (equal a "-e"))
+                                           (car runs))
+                               (make-list 9 "-e"))))
+              (should (equal (nth 2 runs)
+                             '("-e" "tell application \"Spotify\" to if it is running then play"))))
+            ;; A failure is an error, which codec logs.
+            (setenv "CODEC_FAKE_OSASCRIPT_EXIT" "1")
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "not allowed")
+            (should-error (codec-media-spotify-pause))
+            (let ((codec-media-pause-function #'codec-media-spotify-pause))
+              (codec-push-to-talk-start)
+              (codec-push-to-talk-stop))
+            (with-current-buffer codec-log-buffer
+              (should (string-match-p "cannot pause the music: .*not allowed"
+                                      (buffer-string)))))
+        (delete-file log)))))
+
 ;;;; Listener command
 
 (ert-deftest codec-test-listener-arguments ()
@@ -1566,7 +1946,7 @@ STOP-REASON defaults to \"end_turn\"."
 ;;;; Mode line indicator
 
 (defconst codec-test--states
-  '(off starting listening muted held speaking error)
+  '(off starting listening muted stopped held speaking error)
   "Every value of `codec-state'.")
 
 (defmacro codec-test--with-state (state &rest body)
@@ -1601,7 +1981,7 @@ as nerd-icons does, and signals an error for other names."
 (ert-deftest codec-test-indicator-listening-p ()
   (should (codec-indicator-listening-p 'listening))
   (should (codec-indicator-listening-p 'held))
-  (dolist (state '(off starting muted speaking error))
+  (dolist (state '(off starting muted stopped speaking error))
     (should-not (codec-indicator-listening-p state)))
   (codec-test--with-state 'listening
     (should (codec-indicator-listening-p)))

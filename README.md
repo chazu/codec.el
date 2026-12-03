@@ -8,8 +8,8 @@ reply. Everything runs on your machine.
 [![License: GPL v3+](https://img.shields.io/badge/License-GPL%20v3%2B-blue.svg)](LICENSE)
 
 Status: input and output work. You speak, the agent gets a prompt,
-and you hear a summary of the reply. Push-to-talk is not done; see
-[Next](#next).
+and you hear a summary of the reply. Push-to-talk works with a pedal
+that you hold down; see [Three pedals](#three-pedals).
 
 ## How it works
 
@@ -66,7 +66,8 @@ speaker ◄─ say or Piper ◄─ <spoken> summary ◄─────┘
   :straight (codec :type git :host github :repo "chazu/codec.el")
   :after agent-shell
   :commands (codec-mode codec-pedal codec-stop-speaking codec-set-target
-             codec-mute codec-unmute codec-indicator-mode)
+             codec-mute codec-unmute codec-indicator-mode codec-cancel
+             codec-push-to-talk-start codec-push-to-talk-stop)
   :init
   ;; A USB foot pedal that sends S-<f12>:
   (keymap-global-set "S-<f12>" #'codec-pedal)
@@ -123,6 +124,9 @@ not in the list at all, your Emacs build may lack
 |--------------------|---------------------------------------------------------------|
 | `codec-mode`       | Toggle voice input. Starts or stops the listener.             |
 | `codec-pedal`      | Stop the speech if codec speaks; else toggle `codec-mode`.    |
+| `codec-cancel`     | Discard the held prompt and the queued utterances, as "scratch that" does. |
+| `codec-push-to-talk-start` | Capture the microphone while the pedal is held. Turns `codec-mode` on if it is off. |
+| `codec-push-to-talk-stop`  | Stop the capture and send what you said. |
 | `codec-stop-speaking` | Stop the speech at once and listen again (barge-in).       |
 | `codec-set-target` | Send voice prompts to another agent-shell buffer.             |
 | `codec-mute`       | Stop sending. The listener discards audio.                    |
@@ -142,6 +146,49 @@ can talk at once (barge-in). codec stays on. A press while codec does
 not speak turns `codec-mode` on or off.
 
 To find what your pedal sends, press `C-h k` and then the pedal.
+
+A pedal that sends a keyboard key repeats the key while you hold it.
+`codec-pedal` and `codec-cancel` ignore a call that comes less than
+`codec-pedal-repeat-guard` milliseconds (default 300) after the
+previous one. Set it to `nil` to act on each call.
+
+### Three pedals
+
+For a three-pedal USB foot switch (PCsensor), program the pedals with
+[footswitch](https://github.com/rgerganov/footswitch):
+
+```sh
+footswitch -1 -m shift -k f10 -2 -m ctrl -b mouse_middle -3 -m shift -k f12
+```
+
+Then bind them:
+
+```elisp
+(keymap-global-set "S-<f10>" #'codec-cancel)
+(keymap-global-set "C-<down-mouse-2>" #'codec-push-to-talk-start)
+(keymap-global-set "C-<mouse-2>" #'codec-push-to-talk-stop)
+(keymap-global-set "C-<drag-mouse-2>" #'codec-push-to-talk-stop)
+(keymap-global-set "S-<f12>" #'codec-pedal)
+```
+
+- The left pedal discards what codec did not send yet, as "scratch
+  that" does. With nothing to discard, it shows `codec: nothing to
+  cancel`.
+- Hold the center pedal to talk. Release it to send what you said.
+- The right pedal is `codec-pedal`.
+
+The center pedal is a mouse button because Emacs gets no event when a
+keyboard key is released. A mouse button gives `C-down-mouse-2` on
+press and `C-mouse-2` (or `C-drag-mouse-2` if the pointer moved) on
+release.
+
+By default (`codec-capture` is `continuous`), codec listens all the
+time, and the center pedal only ends the utterance at once when you
+release it. Set `codec-capture` to `push-to-talk` to capture only while
+you hold the pedal. Then `codec-mode` on means ready: the mode line
+shows `Codec:ready` until you press the pedal. A press of the center
+pedal turns `codec-mode` on if it is off, and stops the speech if codec
+speaks.
 
 **Target.** When you turn on `codec-mode`, the target is the current
 agent-shell buffer, or else the agent-shell buffer you selected most
@@ -215,6 +262,7 @@ talking. Set `codec-send-trigger` to `phrase`, or run
 | `Codec:…`     | starting: loading the model |
 | `Codec:on`    | listening |
 | `Codec:muted` | muted     |
+| `Codec:ready` | ready, but not capturing: `codec-capture` is `push-to-talk` and the pedal is up |
 | `Codec:held`  | holding a prompt; the next utterance (or "send it" in `phrase` mode) sends it |
 | `Codec:speaking` | speaking a summary; the listener is muted |
 | `Codec:err`   | the listener stopped; see `*codec-listener-log*` |
@@ -243,6 +291,7 @@ Move the mouse on it to see the state and the target buffer.
 | `held`      | `nf-md-microphone_plus`        | `mic:held`  | `warning` |
 | `off`       | `nf-md-microphone_off`         | `mic:off`   | `shadow`  |
 | `muted`     | `nf-md-microphone_variant_off` | `mic:muted` | `shadow`  |
+| `stopped`   | `nf-md-microphone_outline`     | `mic:ready` | `shadow`  |
 | `speaking`  | `nf-md-volume_high`            | `mic:speak` | `shadow`  |
 | `starting`  | `nf-md-timer_sand`             | `mic:...`   | `shadow`  |
 | `error`     | `nf-md-alert`                  | `mic:ERR`   | `error`   |
@@ -281,6 +330,8 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-device`              | `auto`          | `auto`, `mps`, `cpu`, or another CTranslate2 device. |
 | `codec-compute-type`        | `auto`          | `auto`, or a CTranslate2 compute type such as `int8`. |
 | `codec-silence-ms`          | `900`           | Silence that ends an utterance. |
+| `codec-capture`             | `continuous`    | `continuous`, or `push-to-talk` to capture only while the pedal is held. See [Three pedals](#three-pedals). |
+| `codec-pedal-repeat-guard`  | `300`           | Milliseconds in which `codec-pedal` and `codec-cancel` ignore a repeat; `nil` acts on each call. |
 | `codec-drop-phrases`        | `nil`           | Transcripts to drop, besides the built-in list. |
 | `codec-filler-words`        | `nil`           | Filler words, besides the built-in list. A transcript of only filler words is dropped. |
 | `codec-listener-extra-args` | `nil`           | More listener options (`--help` lists them). |
@@ -316,6 +367,30 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-listener-directory`  | `nil` (auto)    | Where `codec_listener.py` is. |
 | `codec-listener-command`    | `nil` (uv)      | Run the listener with another command. |
 | `codec-shutdown-timeout`    | `2`             | Seconds to wait for the listener to quit. |
+| `codec-media-pause-function`| `nil`           | Pauses the music; returns non-nil if music played. See [Music](#music). |
+| `codec-media-resume-function`| `nil`          | Resumes the music. |
+| `codec-media-pause-for`     | `(speaking capturing)` | When to pause: while codec speaks, and while the push-to-talk pedal is held. |
+| `codec-media-spotify-program`| `"osascript"`  | The program that the Spotify functions run. |
+
+### Music
+
+codec can pause your music while it speaks a summary and while you hold
+the push-to-talk pedal. For Spotify on macOS:
+
+```elisp
+(setq codec-media-pause-function #'codec-media-spotify-pause
+      codec-media-resume-function #'codec-media-spotify-resume)
+```
+
+codec resumes the music only if it paused it. If you paused Spotify
+yourself, it stays paused. If Spotify is not running, codec does not
+start it. The first time, macOS asks if Emacs may control Spotify
+(Automation permission). If the pause or resume function fails, codec
+logs the error to `*codec-listener-log*`, shows it once, and goes on.
+
+For another player, set the two options to your own functions. The
+pause function takes no arguments and returns non-nil only if music
+played and it paused it.
 
 ### The voice preamble
 
@@ -503,9 +578,10 @@ fatal; other errors (one bad transcription) are not.
 | `start`  | Start capture. |
 | `quit`   | Exit. End of file on stdin also exits. |
 
-`start` and `stop` are the seam for a later push-to-talk mode: start the
-listener with `--no-autostart`, send `start` on key press and `stop` on
-key release. codec does not use them yet.
+codec uses `start` and `stop` for push-to-talk. With `codec-capture`
+set to `push-to-talk`, it starts the listener with `--no-autostart`,
+sends `start` on pedal press, and sends `stop` on pedal release. With
+`continuous`, it sends `start` again right after `stop`.
 
 **Stderr** has the logs.
 
@@ -521,8 +597,9 @@ make lint    # byte-compile with warnings as errors, checkdoc, package-lint
 package.el's directory, or in `PACKAGE_LINT_DIR`.
 
 The ERT tests use `test/fake-listener.sh` in place of the listener,
-`test/fake-tts.sh` in place of say, Piper and the audio player, and
-stub the agent-shell functions. They play no audio. The Python tests feed synthetic frames
+`test/fake-tts.sh` in place of say, Piper and the audio player,
+`test/fake-osascript.sh` in place of osascript, and stub the
+agent-shell functions. They play no audio. The Python tests feed synthetic frames
 and fake models to the listener.
 
 ## Known issues
@@ -534,8 +611,6 @@ and fake models to the listener.
 
 ## Next
 
-- Push-to-talk: hold the pedal to talk, with the listener's `start`
-  and `stop` commands.
 - Kokoro as a third TTS backend.
 
 ## License

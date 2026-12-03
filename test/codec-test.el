@@ -79,6 +79,8 @@
          (codec-after-send-functions nil)
          (codec-pedal-repeat-guard nil)
          (codec-capture 'continuous)
+         (codec-push-to-talk-max-hold nil)
+         (codec--push-to-talk-timer nil)
          (codec-media-pause-function nil)
          (codec-media-resume-function nil)
          (codec-media-pause-for '(speaking capturing))
@@ -154,7 +156,8 @@
          (codec--reset-speech)
          ;; No timer may run after the test, with the real osascript.
          (dolist (timer (list codec--media-resume-timer
-                              codec--media-spotify-check-timer))
+                              codec--media-spotify-check-timer
+                              codec--push-to-talk-timer))
            (when timer
              (cancel-timer timer)))
          (delete-file codec-test--tts-log)
@@ -1653,6 +1656,85 @@ STOP-REASON defaults to \"end_turn\"."
       (setq codec-test--commands nil)
       (codec-push-to-talk-stop)
       (should-not codec-test--commands))))
+
+(ert-deftest codec-test-push-to-talk-max-hold-stops-lost-release ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-test--with-media t
+      (let ((codec-push-to-talk-max-hold 0.05))
+        (setq codec-test--commands nil)
+        (codec-push-to-talk-start)
+        (should codec--push-to-talk-timer)
+        (should (equal codec-test--media '(pause)))
+        ;; Emacs never gets the release.
+        (should (codec-test--wait-for (lambda () (not codec--push-to-talk))))
+        (should-not codec--push-to-talk-timer)
+        (should (equal codec-test--commands '("start" "stop" "start")))
+        (should (equal codec-test--media '(resume pause)))
+        (should-not codec--media-reasons)
+        (with-current-buffer codec-log-buffer
+          (should (string-match-p "no pedal release after 0.05 seconds"
+                                  (buffer-string))))
+        ;; A late release does nothing more.
+        (codec-push-to-talk-stop)
+        (should (equal codec-test--commands '("start" "stop" "start")))))))
+
+(ert-deftest codec-test-push-to-talk-release-cancels-max-hold ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (let ((codec-push-to-talk-max-hold 0.05))
+      (setq codec-test--commands nil)
+      (codec-push-to-talk-start)
+      (let ((timer codec--push-to-talk-timer))
+        (should timer)
+        ;; A repeat of the start keeps the timer and sends nothing.
+        (codec-push-to-talk-start)
+        (should (eq codec--push-to-talk-timer timer)))
+      (codec-push-to-talk-stop)
+      (should-not codec--push-to-talk-timer)
+      (codec-test--idle 0.15)
+      (should (equal codec-test--commands '("start" "stop" "start")))
+      (with-current-buffer codec-log-buffer
+        (should-not (string-match-p "no pedal release" (buffer-string))))
+      ;; nil means no limit.
+      (let ((codec-push-to-talk-max-hold nil))
+        (codec-push-to-talk-start)
+        (should-not codec--push-to-talk-timer)
+        (codec-push-to-talk-stop)))))
+
+(ert-deftest codec-test-push-to-talk-mode-off-clears-hold ()
+  (codec-test--with-env
+    (let ((codec-capture 'push-to-talk)
+          (codec-push-to-talk-max-hold 0.05)
+          (shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--with-media t
+        (codec-test--start shell)
+        (codec-push-to-talk-start)
+        (codec-mode -1)
+        (should-not codec--push-to-talk)
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))
+        ;; A restart of the mode clears a hold too.
+        (setq codec-test--media nil)
+        (codec-test--start shell)
+        (codec-push-to-talk-start)
+        (codec-test--start shell)
+        (should-not codec--push-to-talk)
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))
+        ;; So does a listener that stops.
+        (setq codec-test--media nil)
+        (codec-push-to-talk-start)
+        (delete-process codec--process)
+        (should (codec-test--wait-for (lambda () (not codec--push-to-talk))))
+        (should-not codec--capturing)
+        (should-not codec--push-to-talk-timer)
+        (should-not codec--media-reasons)
+        (should (equal codec-test--media '(resume pause)))))))
 
 (ert-deftest codec-test-push-to-talk-stops-speech ()
   (codec-test--with-env

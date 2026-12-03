@@ -150,6 +150,13 @@ on only means ready.  A change takes effect when `codec-mode' starts."
   :type '(choice (const :tag "All the time" continuous)
                  (const :tag "While a pedal is held" push-to-talk)))
 
+(defcustom codec-push-to-talk-max-hold 60
+  "Seconds after which codec stops a push-to-talk capture, or nil.
+Emacs can lose the release event of the pedal.  Then codec stops the
+capture after this time, as `codec-push-to-talk-stop' does, and
+resumes the music.  nil means no limit."
+  :type '(choice (const :tag "No limit" nil) number))
+
 (defcustom codec-spoken-open "<spoken>"
   "The tag that opens the spoken summary in a reply to a voice prompt."
   :type 'string)
@@ -330,6 +337,9 @@ as codec inserted it.")
   "Non-nil while codec has the listener capture the microphone.")
 (defvar codec--push-to-talk nil
   "Non-nil while the push-to-talk pedal is held down.")
+(defvar codec--push-to-talk-timer nil
+  "The timer that stops a push-to-talk capture after a lost release.
+See `codec-push-to-talk-max-hold'.")
 (defvar codec--held-pending nil
   "Held transcripts that are not in the prompt yet, oldest first.
 codec cannot insert text while the agent is busy.")
@@ -533,6 +543,7 @@ does not listen."
   "Stop the listener and the speech, and forget the target and the queue."
   (codec--release-hold "codec-mode is off")
   (codec--reset-speech)
+  (codec--push-to-talk-cancel-timer)
   (codec--media-release 'capturing)
   (codec--media-stop)
   (codec--drop-voice-turn)
@@ -613,6 +624,12 @@ ignored.  See `codec-capture'."
       (codec-mode 1))
     (setq codec--push-to-talk t
           codec--capturing t)
+    (codec--push-to-talk-cancel-timer)
+    (when (and (numberp codec-push-to-talk-max-hold)
+               (> codec-push-to-talk-max-hold 0))
+      (setq codec--push-to-talk-timer
+            (run-at-time codec-push-to-talk-max-hold nil
+                         #'codec--push-to-talk-timeout)))
     ;; Before the speech stops, so that the music stays paused.
     (codec--media-hold 'capturing)
     (when (codec--speaking-p)
@@ -627,14 +644,30 @@ The listener transcribes what you said.  With `codec-capture'
 nothing.  Bind this to the click and drag events of the mouse button
 that the pedal sends; the mouse EVENT is ignored."
   (interactive)
+  (codec--push-to-talk-cancel-timer)
   (when codec--push-to-talk
     (setq codec--push-to-talk nil)
     (codec--send "stop")
     (if (eq codec--capture 'push-to-talk)
         (setq codec--capturing nil)
       (codec--send "start"))
-    (codec--media-release 'capturing)
-    (force-mode-line-update t)))
+    (force-mode-line-update t))
+  ;; Always, so that a stop clears a hold fully.
+  (codec--media-release 'capturing))
+
+(defun codec--push-to-talk-cancel-timer ()
+  "Cancel the timer of `codec-push-to-talk-max-hold', if any."
+  (when codec--push-to-talk-timer
+    (cancel-timer codec--push-to-talk-timer)
+    (setq codec--push-to-talk-timer nil)))
+
+(defun codec--push-to-talk-timeout ()
+  "Stop a push-to-talk capture whose pedal release Emacs lost."
+  (setq codec--push-to-talk-timer nil)
+  (when codec--push-to-talk
+    (codec--log "push-to-talk: no pedal release after %s seconds; \
+stopped the capture" codec-push-to-talk-max-hold)
+    (codec-push-to-talk-stop)))
 
 (defun codec-toggle-send-trigger ()
   "Switch `codec-send-trigger' between `silence' and `phrase'."
@@ -1888,6 +1921,11 @@ The device and compute type are absent from older listeners."
              (not (process-live-p process)))
     (setq codec--process nil
           codec--error (or codec--last-error (string-trim event)))
+    ;; No capture without a listener: forget a held pedal.
+    (codec--push-to-talk-cancel-timer)
+    (setq codec--push-to-talk nil
+          codec--capturing (not (eq codec--capture 'push-to-talk)))
+    (codec--media-release 'capturing)
     (message "codec: the listener stopped: %s (see %s)"
              codec--error codec-log-buffer)
     (force-mode-line-update t)))

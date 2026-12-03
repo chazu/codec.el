@@ -201,6 +201,12 @@ shows `Codec:ready` until you press the pedal. A press of the center
 pedal turns `codec-mode` on if it is off, and stops the speech if codec
 speaks.
 
+Sometimes Emacs does not get the release of the center pedal. Then
+codec stops the capture after `codec-push-to-talk-max-hold` seconds
+(60 by default), as a release does, resumes the music, and writes a
+line to `*codec-listener-log*`. To stop it before that time, press and
+release the center pedal again, or turn `codec-mode` off.
+
 **Target.** When you turn on `codec-mode`, the target is the current
 agent-shell buffer, or else the agent-shell buffer you selected most
 recently. If there is no agent-shell buffer, codec starts muted. If the
@@ -342,6 +348,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-compute-type`        | `auto`          | `auto`, or a CTranslate2 compute type such as `int8`. |
 | `codec-silence-ms`          | `900`           | Silence that ends an utterance. |
 | `codec-capture`             | `continuous`    | `continuous`, or `push-to-talk` to capture only while the pedal is held. See [Three pedals](#three-pedals). |
+| `codec-push-to-talk-max-hold` | `60`          | Seconds after which codec stops a push-to-talk capture, if Emacs lost the pedal release; `nil` means no limit. |
 | `codec-pedal-repeat-guard`  | `300`           | Milliseconds in which `codec-pedal` and `codec-cancel` ignore a repeat; `nil` acts on each call. |
 | `codec-drop-phrases`        | `nil`           | Transcripts to drop, besides the built-in list. |
 | `codec-filler-words`        | `nil`           | Filler words, besides the built-in list. A transcript of only filler words is dropped. |

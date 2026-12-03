@@ -14,8 +14,11 @@ Stdout carries one JSON object per line and nothing else:
     {"type": "utterance", "text": "."} one finished, filtered transcript
     {"type": "error", "message": "."}  something went wrong
 
-Stdin takes one command per line: mute, unmute, start, stop, quit.
-End of file on stdin means quit.  Logs go to stderr.
+Stdin takes one command per line: mute, unmute, start, stop, hold,
+release, quit.  `hold' captures and keeps the whole utterance until
+`release', which sends it as one utterance and goes back to the capture
+state from before the hold (push-to-talk).  End of file on stdin means
+quit.  Logs go to stderr.
 """
 
 from __future__ import annotations
@@ -40,8 +43,9 @@ log = logging.getLogger("codec")
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512  # 32 ms, the window Silero VAD takes at 16 kHz
 FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE
+WHISPER_WINDOW_S = 30  # Whisper decodes 30 seconds at a time
 
-COMMANDS = frozenset({"mute", "unmute", "start", "stop", "quit"})
+COMMANDS = frozenset({"mute", "unmute", "start", "stop", "hold", "release", "quit"})
 
 # Whisper's usual inventions on silence or breath noise.  Compared after
 # `normalize', so case and punctuation do not matter.
@@ -142,6 +146,7 @@ class SegmenterConfig:
     pre_roll_ms: int = 300  # audio kept from before speech started
     post_roll_ms: int = 200  # trailing silence kept after speech
     max_utterance_s: float = 30.0  # cut an utterance this long
+    max_hold_s: float = 300.0  # during a hold, cut an utterance this long
 
     def frames(self, ms: float) -> int:
         return max(0, int(ms // FRAME_MS))
@@ -152,10 +157,15 @@ class Segmenter:
 
     Feed it each frame with the VAD's speech probability.  `feed' returns
     the audio of an utterance when trailing silence ends it.
+
+    In hold mode (from `hold' to `release'), silence does not end an
+    utterance and `max_utterance_s' does not cut it; only `max_hold_s'
+    does.  `release' returns all the speech of the hold as one utterance.
     """
 
     def __init__(self, config: SegmenterConfig = SegmenterConfig()):
         self.config = config
+        self._holding = False
         self.reset()
 
     def reset(self) -> None:
@@ -169,6 +179,26 @@ class Segmenter:
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def holding(self) -> bool:
+        return self._holding
+
+    def hold(self) -> None:
+        """Keep the utterance going until `release'.
+
+        An utterance in progress becomes the start of the held one.
+        """
+        self._holding = True
+
+    def release(self) -> Optional[np.ndarray]:
+        """End hold mode and return the held utterance, if any."""
+        self._holding = False
+        return self.flush()
+
+    def cancel_hold(self) -> None:
+        """End hold mode and keep the utterance in progress, if any."""
+        self._holding = False
 
     def feed(self, frame: np.ndarray, prob: float) -> Optional[np.ndarray]:
         cfg = self.config
@@ -192,6 +222,10 @@ class Segmenter:
             if prob >= cfg.threshold:
                 self._speech_frames += 1
 
+        if self._holding:
+            if len(self._frames) * FRAME_MS >= cfg.max_hold_s * 1000:
+                return self._finish()
+            return None
         if self._silence_frames >= max(1, cfg.frames(cfg.min_silence_ms)):
             return self._finish()
         if len(self._frames) * FRAME_MS >= cfg.max_utterance_s * 1000:
@@ -336,13 +370,16 @@ class WhisperTranscriber:
         return getattr(self._model.model, "device", None)
 
     def __call__(self, audio: np.ndarray) -> str:
+        # Audio longer than one window (a push-to-talk hold) is decoded
+        # with timestamps: then each window starts after the last whole
+        # segment, and no word at a window edge is lost.
         segments, _info = self._model.transcribe(
             audio,
             language=self._language,
             beam_size=self._beam_size,
             vad_filter=False,
             condition_on_previous_text=False,
-            without_timestamps=True,
+            without_timestamps=len(audio) <= WHISPER_WINDOW_S * SAMPLE_RATE,
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -380,6 +417,7 @@ class Listener:
         self.filler_words = tuple(filler_words)
         self.capturing = capturing
         self.muted = muted
+        self._capturing_before_hold = capturing
         self.inbox: queue.Queue = queue.Queue()
         self.utterances: queue.Queue = queue.Queue()
         self._pending = np.zeros(0, dtype=np.float32)
@@ -416,20 +454,37 @@ class Listener:
             return True
         return self.handle_command(value)
 
+    @property
+    def holding(self) -> bool:
+        return self.segmenter.holding
+
     def handle_command(self, command: str) -> bool:
         if command == "quit":
             return False
         if command == "mute":
+            if self.holding:
+                self._end_hold()
             self.muted = True
             self._discard()
         elif command == "unmute":
             self.muted = False
         elif command == "start":
             self.capturing = True
+            self._capturing_before_hold = True
         elif command == "stop":
+            self.segmenter.cancel_hold()
             self.capturing = False
             self._queue(self.segmenter.flush())
             self._discard()
+        elif command == "hold":
+            if not self.holding:
+                self._capturing_before_hold = self.capturing
+                self.capturing = True
+                self.segmenter.hold()
+        elif command == "release":
+            if self.holding:
+                self._queue(self.segmenter.release())
+                self._end_hold()
         else:
             self.emit("error", message=f"unknown command: {command}")
             return True
@@ -444,6 +499,13 @@ class Listener:
             frame = buf[start : start + FRAME_SAMPLES]
             self._queue(self.segmenter.feed(frame, self.vad(frame)))
         self._pending = buf[whole:]
+
+    def _end_hold(self) -> None:
+        """End the hold and go back to the capture state from before it."""
+        self.segmenter.cancel_hold()
+        self.capturing = self._capturing_before_hold
+        if not self.capturing:
+            self._discard()
 
     def _queue(self, audio: Optional[np.ndarray]) -> None:
         if audio is not None:

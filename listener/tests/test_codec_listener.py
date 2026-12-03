@@ -57,6 +57,8 @@ def test_emitter_writes_whole_lines_and_flushes():
         ("  UNMUTE \r\n", "unmute"),
         ("start", "start"),
         ("stop", "stop"),
+        ("hold\n", "hold"),
+        ("Release", "release"),
         ("quit\n", "quit"),
         ("", None),
         ("mute now", None),
@@ -196,6 +198,60 @@ def test_flush_ends_utterance_in_progress():
     assert seg.flush() is None
 
 
+def test_hold_keeps_speech_through_long_silence():
+    cfg = cl.SegmenterConfig(min_silence_ms=ms(5), pre_roll_ms=ms(2), post_roll_ms=ms(1), min_speech_ms=ms(1))
+    seg = cl.Segmenter(cfg)
+    seg.hold()
+    probs = [0.0] * 10 + [0.9] * 10 + [0.0] * 30 + [0.9] * 10 + [0.0] * 20
+    assert run(seg, probs) == []
+    assert seg.in_speech
+    audio = seg.release()
+    assert not seg.holding
+    # 2 frames of pre-roll, both speech parts with the pause, 1 frame of post-roll.
+    assert frame_ids(audio) == list(range(8, 61))
+
+
+def test_hold_is_not_cut_at_max_utterance():
+    cfg = cl.SegmenterConfig(min_speech_ms=ms(1), max_utterance_s=ms(20) / 1000, max_hold_s=ms(100) / 1000)
+    seg = cl.Segmenter(cfg)
+    seg.hold()
+    assert run(seg, [0.9] * 45) == []
+    assert len(seg.release()) == 45 * FRAME
+
+
+def test_hold_is_cut_at_max_hold():
+    cfg = cl.SegmenterConfig(min_speech_ms=ms(1), max_hold_s=ms(20) / 1000)
+    seg = cl.Segmenter(cfg)
+    seg.hold()
+    assert len(run(seg, [0.9] * 45)) == 2
+    assert seg.release() is not None
+
+
+def test_hold_keeps_only_pre_roll_before_speech():
+    cfg = cl.SegmenterConfig(pre_roll_ms=ms(3), min_speech_ms=ms(1))
+    seg = cl.Segmenter(cfg)
+    seg.hold()
+    run(seg, [0.0] * 100 + [0.9] * 5)
+    assert frame_ids(seg.release()) == list(range(97, 105))
+
+
+def test_release_without_speech_yields_nothing():
+    seg = cl.Segmenter(cl.SegmenterConfig(min_speech_ms=ms(1)))
+    seg.hold()
+    assert run(seg, [0.0] * 100) == []
+    assert seg.release() is None
+
+
+def test_hold_takes_over_utterance_in_progress():
+    cfg = cl.SegmenterConfig(min_silence_ms=ms(5), min_speech_ms=ms(1), pre_roll_ms=ms(1), post_roll_ms=0)
+    seg = cl.Segmenter(cfg)
+    assert run(seg, [0.0] * 2 + [0.9] * 5) == []
+    seg.hold()
+    for i in range(7, 30):
+        assert seg.feed(np.full(FRAME, float(i), dtype=np.float32), 0.9 if i >= 20 else 0.0) is None
+    assert frame_ids(seg.release()) == list(range(1, 30))
+
+
 # --- Listener --------------------------------------------------------------
 
 
@@ -324,6 +380,116 @@ def test_muted_state_wins_over_capture():
     assert events.types() == ["muted"]
 
 
+def test_hold_sends_one_utterance_on_release():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("hold")
+    assert listener.active
+    speak(listener, speech=10, silence=30)  # silence far past min_silence_ms
+    speak(listener, speech=10, silence=30)
+    assert listener.utterances.empty()
+    listener.handle_command("release")
+    audio = listener.utterances.get_nowait()
+    assert listener.utterances.empty()
+    assert len(audio) > 2 * 10 * FRAME  # both speech parts and the pause
+    assert listener.transcribe(audio) == "Run the tests."
+    assert events.types() == ["listening", "stopped", "utterance"]
+
+
+def test_release_goes_back_to_capture():
+    listener, events = make_listener()
+    speak(listener)
+    listener.utterances.get_nowait()  # an utterance before the hold
+    listener.handle_command("hold")
+    speak(listener, speech=10, silence=30)
+    listener.handle_command("release")
+    assert listener.utterances.qsize() == 1
+    assert listener.active
+    assert not listener.holding
+    # Capture goes on with the usual end of utterance on silence.
+    speak(listener)
+    assert listener.utterances.qsize() == 2
+    assert events.types() == ["listening", "listening"]
+
+
+def test_release_goes_back_to_stopped():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("hold")
+    listener.dispatch(("audio", np.concatenate(frames(10, 0.9))[:-100]))
+    listener.handle_command("release")
+    assert not listener.active
+    assert listener.state() == "stopped"
+    assert listener._pending.size == 0
+    speak(listener)
+    assert listener.utterances.qsize() == 1
+
+
+def test_release_without_speech_sends_nothing():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("hold")
+    speak(listener, speech=0, silence=40)
+    listener.handle_command("release")
+    assert listener.utterances.empty()
+    assert events.types() == ["listening", "stopped"]
+
+
+def test_listener_hold_takes_over_utterance_in_progress():
+    listener, events = make_listener()
+    listener.dispatch(("audio", np.concatenate(frames(5, 0.9))))
+    listener.handle_command("hold")
+    speak(listener, speech=5, silence=30)
+    assert listener.utterances.empty()
+    listener.handle_command("release")
+    assert len(listener.utterances.get_nowait()) >= 10 * FRAME
+    assert listener.utterances.empty()
+
+
+def test_release_without_hold_and_second_hold_do_nothing():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("release")
+    assert listener.state() == "stopped"
+    listener.handle_command("hold")
+    listener.handle_command("hold")
+    listener.handle_command("release")
+    assert listener.state() == "stopped"  # not the state of the first hold
+    assert not listener.holding
+    assert events.types() == ["stopped", "listening", "listening", "stopped"]
+
+
+def test_stop_during_hold_flushes_and_ends_hold():
+    listener, events = make_listener()
+    listener.handle_command("hold")
+    speak(listener, speech=10, silence=30)
+    listener.handle_command("stop")
+    assert listener.utterances.qsize() == 1
+    assert not listener.holding
+    assert listener.state() == "stopped"
+    listener.handle_command("release")
+    assert listener.state() == "stopped"
+    assert events.types() == ["listening", "stopped", "stopped"]
+
+
+def test_mute_during_hold_discards_and_ends_hold():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("hold")
+    speak(listener, speech=10, silence=30)
+    listener.handle_command("mute")
+    assert not listener.holding
+    assert not listener.capturing
+    listener.handle_command("release")
+    listener.handle_command("unmute")
+    assert listener.utterances.empty()
+    assert listener.state() == "stopped"
+    assert events.types() == ["listening", "muted", "muted", "stopped"]
+
+
+def test_start_during_hold_keeps_capture_after_release():
+    listener, events = make_listener(capturing=False)
+    listener.handle_command("hold")
+    listener.handle_command("start")
+    listener.handle_command("release")
+    assert listener.state() == "listening"
+
+
 def test_quit_and_unknown_commands():
     listener, events = make_listener()
     assert listener.dispatch(("command", "quit")) is False
@@ -426,6 +592,24 @@ def test_load_transcriber_does_not_fall_back_from_other_devices():
 def test_load_transcriber_reports_the_device_auto_picked():
     _t, device, _c = cl.load_transcriber(FakeLoader(reported="cpu"), "auto", "int8")
     assert device == "cpu"
+
+
+class FakeWhisperModel:
+    def __init__(self):
+        self.calls = []
+
+    def transcribe(self, audio, **kw):
+        self.calls.append(kw)
+        segments = [type("S", (), {"text": " Run the tests. "}), type("S", (), {"text": "Then commit."})]
+        return iter(segments), None
+
+
+@pytest.mark.parametrize("seconds,without_timestamps", [(5, True), (30, True), (75, False)])
+def test_whisper_transcriber_decodes_long_audio_with_timestamps(seconds, without_timestamps):
+    t = cl.WhisperTranscriber.__new__(cl.WhisperTranscriber)
+    t._model, t._language, t._beam_size = FakeWhisperModel(), "en", 5
+    assert t(np.zeros(seconds * cl.SAMPLE_RATE, dtype=np.float32)) == "Run the tests. Then commit."
+    assert t._model.calls[0]["without_timestamps"] is without_timestamps
 
 
 def run_download_only(monkeypatch, loader, system="Darwin", machine="arm64", args=()):

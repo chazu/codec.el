@@ -91,6 +91,8 @@
          (codec-media-resume-delay 0)
          (codec--media-resume-timer nil)
          (codec--media-resumed-at nil)
+         (codec--media-spotify-check-delay 0.05)
+         (codec--media-spotify-check-timer nil)
          (kill-emacs-hook nil)
          (codec--pedal-times nil)
          (codec-test--commands nil)
@@ -151,7 +153,8 @@
          (codec-mode -1)
          (codec--reset-speech)
          ;; No timer may run after the test, with the real osascript.
-         (dolist (timer (list codec--media-resume-timer))
+         (dolist (timer (list codec--media-resume-timer
+                              codec--media-spotify-check-timer))
            (when timer
              (cancel-timer timer)))
          (delete-file codec-test--tts-log)
@@ -1954,6 +1957,87 @@ The stubs record their calls in `codec-test--media'."
               (should (string-match-p "cannot pause the music: .*not allowed"
                                       (buffer-string)))))
         (delete-file log)))))
+
+(defconst codec-test--spotify-play
+  '("-e" "tell application \"Spotify\" to if it is running then play")
+  "The run of test/fake-osascript.sh for a Spotify play.")
+
+(ert-deftest codec-test-media-spotify-pause-after-resume ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (let ((log (make-temp-file "codec-osascript-log"))
+          (codec-media-pause-function #'codec-media-spotify-pause)
+          (codec-media-resume-function #'codec-media-spotify-resume))
+      (unwind-protect
+          (progn
+            (setenv "CODEC_FAKE_OSASCRIPT_LOG" log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (codec-push-to-talk-start)
+            (codec-push-to-talk-stop)
+            (should codec--media-resumed-at)
+            ;; Spotify still says it does not play: pause all the same.
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "")
+            (codec-push-to-talk-start)
+            (should codec--media-paused)
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 3))
+              (should (equal (nth 1 runs) codec-test--spotify-play))
+              (should (equal (nth 2 runs)
+                             '("-e" "tell application \"Spotify\" to if it is running then pause"))))
+            (codec-push-to-talk-stop)
+            (should (= (length (codec-test--osascript-runs log)) 4))
+            ;; Long after the resume, the pause checks the state again.
+            (setq codec--media-resumed-at (- (float-time) 5))
+            (should-not (codec-media-spotify-pause))
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 5))
+              (should (string-match-p "if player state is playing then"
+                                      (string-join (nth 4 runs) "\n")))))
+        (delete-file log)))))
+
+(ert-deftest codec-test-media-spotify-resume-retry ()
+  (codec-test--with-env
+    (let ((log (make-temp-file "codec-osascript-log")))
+      (unwind-protect
+          (progn
+            (setenv "CODEC_FAKE_OSASCRIPT_LOG" log)
+            ;; Spotify does not play after the play: play once more.
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (should-not (codec-media-spotify-resume))
+            (should (equal (codec-test--osascript-runs log)
+                           (list codec-test--spotify-play)))
+            (should (codec-test--wait-for
+                     (lambda ()
+                       (= (length (codec-test--osascript-runs log)) 3))))
+            (codec-test--idle 0.15)
+            (let ((runs (codec-test--osascript-runs log)))
+              (should (= (length runs) 3))
+              (should (string-match-p "if player state is playing then"
+                                      (string-join (nth 1 runs) "\n")))
+              (should (equal (nth 2 runs) codec-test--spotify-play)))
+            (with-current-buffer codec-log-buffer
+              (should (string-match-p "Spotify does not play after a resume"
+                                      (buffer-string))))
+            ;; Spotify plays: no second play.
+            (delete-file log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "playing")
+            (codec-media-spotify-resume)
+            (should (codec-test--wait-for
+                     (lambda ()
+                       (= (length (codec-test--osascript-runs log)) 2))))
+            (codec-test--idle 0.15)
+            (should (= (length (codec-test--osascript-runs log)) 2))
+            ;; A reason is active again: no check, no second play.
+            (delete-file log)
+            (setenv "CODEC_FAKE_OSASCRIPT_OUTPUT" "paused")
+            (codec-media-spotify-resume)
+            (setq codec--media-reasons '(speaking))
+            (codec-test--idle 0.15)
+            (should-not codec--media-spotify-check-timer)
+            (should (equal (codec-test--osascript-runs log)
+                           (list codec-test--spotify-play))))
+        (when (file-exists-p log)
+          (delete-file log))))))
 
 ;;;; Listener command
 

@@ -1665,29 +1665,73 @@ Return its output, trimmed.  Signal an error if it fails."
         (error "%s failed: %s %s" codec-media-spotify-program status output))
       output)))
 
+(defvar codec--media-spotify-check-delay 0.5
+  "Seconds after a play until `codec-media-spotify-resume' checks it.")
+(defvar codec--media-spotify-check-timer nil
+  "The timer that checks that Spotify plays after a resume.")
+
 (defun codec-media-spotify-pause ()
   "Pause Spotify on macOS, and return non-nil if it was playing.
 Do not start Spotify if it is not running.  For
 `codec-media-pause-function'.  macOS asks once if Emacs may control
-Spotify."
-  (equal (codec--osascript
-          "tell application \"Spotify\""
-          "if it is running then"
-          "if player state is playing then"
-          "pause"
-          "return \"paused\""
-          "end if"
-          "end if"
-          "end tell"
-          "return \"\"")
-         "paused"))
+Spotify.  Spotify reports its new state some time after a play, so
+if codec resumed the music a short time ago, pause without a check
+and return non-nil."
+  (if (codec--media-resumed-recently-p)
+      (progn
+        (codec--osascript
+         "tell application \"Spotify\" to if it is running then pause")
+        t)
+    (equal (codec--osascript
+            "tell application \"Spotify\""
+            "if it is running then"
+            "if player state is playing then"
+            "pause"
+            "return \"paused\""
+            "end if"
+            "end if"
+            "end tell"
+            "return \"\"")
+           "paused")))
 
 (defun codec-media-spotify-resume ()
   "Play Spotify on macOS if it is running.
-For `codec-media-resume-function'."
+For `codec-media-resume-function'.  Spotify can miss a play that
+comes soon after a pause, so check the state a short time later, and
+play again if it does not play."
+  (when codec--media-spotify-check-timer
+    (cancel-timer codec--media-spotify-check-timer)
+    (setq codec--media-spotify-check-timer nil))
   (codec--osascript
    "tell application \"Spotify\" to if it is running then play")
+  (setq codec--media-spotify-check-timer
+        (run-at-time codec--media-spotify-check-delay nil
+                     #'codec--media-spotify-check))
   nil)
+
+(defun codec--media-spotify-check ()
+  "Play Spotify again if it does not play after a resume.
+Do nothing if codec paused the music again in the meantime."
+  (setq codec--media-spotify-check-timer nil)
+  (unless (or codec--media-reasons codec--media-paused)
+    (codec--media-call
+     (lambda ()
+       (let ((state (codec--osascript
+                     "tell application \"Spotify\""
+                     "if it is running then"
+                     "if player state is playing then"
+                     "return \"playing\""
+                     "end if"
+                     "return \"paused\""
+                     "end if"
+                     "end tell"
+                     "return \"\"")))
+         (unless (member state '("" "playing"))
+           (codec--log "Spotify does not play after a resume; play again")
+           (setq codec--media-resumed-at (float-time))
+           (codec--osascript
+            "tell application \"Spotify\" to if it is running then play"))))
+     "resume")))
 
 ;;;; Listener process
 

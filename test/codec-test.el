@@ -659,6 +659,47 @@
       (should (equal (codec-test--sent-texts)
                      (list (codec-wrap-transcript "Run the tests.")))))))
 
+(ert-deftest codec-test-cancel-command-discards-held ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (codec--handle-utterance "Delete the build, hold please.")
+      (should (eq (codec-state) 'held))
+      (codec-cancel)
+      (should (equal (car codec-test--messages) "codec: discarded"))
+      (should (equal (with-current-buffer shell (buffer-string)) ""))
+      (should-not codec--held)
+      (should (eq (codec-state) 'listening))
+      (should-not (codec-test--sent-texts)))))
+
+(ert-deftest codec-test-cancel-command-discards-queue ()
+  (codec-test--with-env
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (codec-test--start shell)
+      (setq codec-test--busy t)
+      (codec--handle-utterance "Delete the build directory.")
+      (should codec--queue)
+      (should codec--flush-timer)
+      (codec-cancel)
+      (should-not codec--queue)
+      (should-not codec--flush-timer)
+      (should (equal (car codec-test--messages) "codec: discarded"))
+      (setq codec-test--busy nil)
+      (codec-test--fire shell 'turn-complete)
+      (accept-process-output nil 0.1)
+      (should-not codec-test--sent))))
+
+(ert-deftest codec-test-cancel-command-nothing-to-cancel ()
+  (codec-test--with-env
+    (codec-test--start (codec-test--shell "*agent-shell a*"))
+    (codec-cancel)
+    (should (equal (car codec-test--messages) "codec: nothing to cancel"))
+    ;; It works with `codec-mode' off too.
+    (codec-mode -1)
+    (setq codec-test--messages nil)
+    (codec-cancel)
+    (should (equal codec-test--messages '("codec: nothing to cancel")))))
+
 (ert-deftest codec-test-held-send-while-busy-queues ()
   (codec-test--with-env
     (let ((shell (codec-test--shell "*agent-shell a*")))

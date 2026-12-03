@@ -554,6 +554,16 @@ was gone, unmute it."
     (codec--set-muted nil))
   (message "codec: sending to %s" (buffer-name buffer)))
 
+(defun codec-cancel ()
+  "Discard what codec did not send yet, as \"scratch that\" does.
+Discard the held prompt, see `codec-hold-phrases', and the utterances
+that wait for a busy agent.  A prompt that codec already sent stays.
+Bind this to a pedal."
+  (interactive)
+  (if (or codec--held codec--held-pending codec--queue codec--flush-timer)
+      (codec--discard)
+    (message "codec: nothing to cancel")))
+
 (defun codec-toggle-send-trigger ()
   "Switch `codec-send-trigger' between `silence' and `phrase'."
   (interactive)
@@ -720,10 +730,7 @@ The phrase must start at a word boundary."
      (codec--muted
       (codec--log "dropped while muted: %s" text))
      ((codec--cancel-phrase-p text)
-      (codec--clear-queue)
-      (if (and codec--held (not (codec--cancel-held)))
-          (message "codec: discarded; your edited text stays in the prompt")
-        (message "codec: discarded")))
+      (codec--discard))
      ((codec--trailing-cancel-p text)
       (codec--log "discarded: %s" text)
       (cond (codec--held (message "codec: discarded (still held)"))
@@ -748,6 +755,14 @@ The phrase must start at a word boundary."
       (when codec--queue
         (message "codec: agent busy; queued %d utterance(s)"
                  (length codec--queue)))))))
+
+(defun codec--discard ()
+  "Discard the queued transcripts and the held prompt, and say so.
+This is what a phrase in `codec-cancel-phrases' does."
+  (codec--clear-queue)
+  (if (and codec--held (not (codec--cancel-held)))
+      (message "codec: discarded; your edited text stays in the prompt")
+    (message "codec: discarded")))
 
 (defun codec--clear-queue ()
   "Discard the queued transcripts and stop trying to send them."

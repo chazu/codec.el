@@ -305,6 +305,24 @@ nil means it always shows `codec-indicator-text'."
   "Seconds to wait for the listener to quit before it is killed."
   :type 'number)
 
+(defcustom codec-target-policy 'visible
+  "How codec chooses the agent-shell buffer that gets voice prompts.
+`visible' means the agent-shell buffer that you see.  codec chooses
+it again each time it sends, in this order: the one in the selected
+window; one in a window of the selected frame, the window selected
+last first; one in a window of any frame; the last target, if it is
+live; the agent-shell buffer used last.  While codec holds a prompt,
+see `codec-hold-phrases', the target stays.  codec mutes itself only
+when there is no agent-shell buffer, and unmutes when one exists.
+
+`fixed' means the buffer chosen when `codec-mode' starts: the current
+agent-shell buffer, or else the one selected last.  If that buffer is
+killed, codec mutes itself until `codec-set-target'.
+
+`codec-set-target' pins a buffer with either value."
+  :type '(choice (const :tag "The agent-shell buffer you see" visible)
+                 (const :tag "The buffer chosen at start" fixed)))
+
 (defcustom codec-queue-retry-interval 1
   "Seconds between checks of a busy agent while utterances are queued.
 codec also sends the queue when the agent's turn completes, but a
@@ -333,6 +351,10 @@ the preamble."
 (defvar codec--error nil "The message of the error that stopped the listener.")
 (defvar codec--last-error nil "The message of the listener's last error event.")
 (defvar codec--target nil "The agent-shell buffer that gets voice prompts.")
+(defvar codec--pinned nil
+  "Non-nil if `codec-set-target' pinned the target.
+Then codec does not follow the visible agent-shell buffer; see
+`codec-target-policy'.")
 (defvar codec--subscriptions nil
   "The agent-shell event subscriptions, as (BUFFER . TOKEN) pairs.")
 (defvar codec--queue nil
@@ -374,8 +396,8 @@ codec cannot insert text while the agent is busy.")
 
 When on, a local listener captures the microphone and each utterance
 is sent to the target agent-shell buffer as a prompt, with
-`codec-voice-preamble'.  The target is the agent-shell buffer that is
-current, or else the one selected most recently; change it with
+`codec-voice-preamble'.  The target is the agent-shell buffer that
+you see; see `codec-target-policy'.  Pin another one with
 `codec-set-target'.  While the agent is in a turn, utterances wait
 and go out when the turn completes.  Say a phrase in
 `codec-cancel-phrases' to discard them.  End an utterance with a
@@ -553,7 +575,10 @@ does not listen."
   (setq codec--capture codec-capture
         codec--hands-free (not (eq codec-capture 'push-to-talk))
         codec--capturing codec--hands-free)
-  (codec--set-target (codec--pick-target))
+  (codec--set-target (if (codec--follow-visible-p)
+                         (codec--visible-target)
+                       (codec--pick-target)))
+  (add-hook 'after-change-major-mode-hook #'codec--major-mode-changed)
   (condition-case err
       (setq codec--process (codec--make-process))
     (error
@@ -561,7 +586,7 @@ does not listen."
      (message "codec: cannot start the listener: %s" codec--error)))
   (unless codec--target
     (codec--mute-for-target
-     "codec: no agent-shell buffer; muted until `codec-set-target'"))
+     (concat "codec: no agent-shell buffer; " (codec--muted-until))))
   (force-mode-line-update t))
 
 (defun codec--stop ()
@@ -575,7 +600,9 @@ does not listen."
   (codec--unsubscribe)
   (codec--stop-process)
   (codec--clear-queue)
+  (remove-hook 'after-change-major-mode-hook #'codec--major-mode-changed)
   (setq codec--target nil
+        codec--pinned nil
         codec--ready nil
         codec--device nil
         codec--muted nil
@@ -606,25 +633,44 @@ The listener discards audio while muted."
   (interactive)
   (unless codec-mode
     (user-error "`codec-mode' is off"))
+  (codec--resolve-target)
   (unless (codec--target-live-p)
-    (user-error "No agent-shell target; use `codec-set-target'"))
+    (user-error (if (codec--follow-visible-p)
+                    "There is no agent-shell buffer"
+                  "No agent-shell target; use `codec-set-target'")))
   (codec--set-muted nil)
   (setq codec--muted-for-target nil)
   (message "codec: listening"))
 
 (defun codec-set-target (buffer)
-  "Send voice prompts to the agent-shell BUFFER.
-Interactively, read the buffer, with the current one as default if it
-is an agent-shell buffer.  If codec muted itself because its target
-was gone, unmute it."
-  (interactive (list (codec--read-target)))
-  (unless (codec--agent-shell-buffer-p buffer)
-    (user-error "%s is not an agent-shell buffer" buffer))
-  (codec--set-target buffer)
-  (when (and codec--muted codec--muted-for-target)
-    (setq codec--muted-for-target nil)
-    (codec--set-muted nil))
-  (message "codec: sending to %s" (buffer-name buffer)))
+  "Send voice prompts to the agent-shell BUFFER, and pin it.
+Then codec sends to BUFFER also when you see another agent-shell
+buffer, until `codec-mode' stops.  With `codec-target-policy'
+`visible', codec follows the visible agent-shell buffer again when
+BUFFER is killed, or when BUFFER is nil.  Interactively, read the
+buffer, with the current one as default if it is an agent-shell
+buffer; with a prefix argument, BUFFER is nil.  If codec muted itself
+because it had no target, unmute it.  The reply to a voice prompt
+that is in progress in the old target is not spoken."
+  (interactive (list (unless current-prefix-arg (codec--read-target))))
+  (cond
+   (buffer
+    (unless (codec--agent-shell-buffer-p buffer)
+      (user-error "%s is not an agent-shell buffer" buffer))
+    (codec--drop-voice-turn)
+    (setq codec--pinned t)
+    (codec--set-target buffer)
+    (when (and codec--muted codec--muted-for-target)
+      (setq codec--muted-for-target nil)
+      (codec--set-muted nil))
+    (message "codec: sending to %s" (buffer-name buffer)))
+   ((not (eq codec-target-policy 'visible))
+    (user-error "`codec-target-policy' is not `visible'; give a buffer"))
+   (t
+    (setq codec--pinned nil)
+    (codec--resolve-target)
+    (message "codec: sending to the agent-shell buffer you see (now %s)"
+             (if codec--target (buffer-name codec--target) "none")))))
 
 (defun codec-cancel ()
   "Discard what codec did not send yet, as \"scratch that\" does.
@@ -745,6 +791,80 @@ the listener works offline."
   (seq-find #'codec--agent-shell-buffer-p
             (cons (current-buffer) (buffer-list))))
 
+(defun codec--follow-visible-p ()
+  "Return non-nil if the target follows the visible agent-shell buffer."
+  (and (eq codec-target-policy 'visible) (not codec--pinned)))
+
+(defun codec--muted-until ()
+  "Return the end of the message that tells why codec is muted."
+  (if (codec--follow-visible-p)
+      "muted until there is one"
+    "muted until `codec-set-target'"))
+
+(defun codec--window-shell (windows)
+  "Return the agent-shell buffer in the window of WINDOWS selected last.
+Only windows that show an agent-shell buffer count.  Return nil if
+there is none."
+  (let (best best-time)
+    (dolist (window windows)
+      (let ((buffer (window-buffer window))
+            (time (or (window-use-time window) 0)))
+        (when (and (codec--agent-shell-buffer-p buffer)
+                   (or (null best) (> time best-time)))
+          (setq best buffer
+                best-time time))))
+    best))
+
+(defun codec--visible-target ()
+  "Return the agent-shell buffer that `codec-target-policy' `visible' gives.
+Return nil if there is no agent-shell buffer."
+  (or (codec--window-shell (list (selected-window)))
+      (codec--window-shell (window-list nil 'never))
+      (codec--window-shell (window-list-1 nil 'never t))
+      (and (codec--target-live-p) codec--target)
+      (seq-find #'codec--agent-shell-buffer-p (buffer-list))))
+
+(defvar codec--keep-target nil
+  "Non-nil while `codec--resolve-target' must not change the target.")
+
+(defun codec--resolve-target ()
+  "Choose the target again, if it follows the visible agent-shell buffer.
+With `codec-target-policy' `visible', a pinned target that is gone
+is no longer pinned.  While codec holds a prompt, the live target
+stays.  If codec muted itself for lack of a target and there is one
+now, unmute.  If there is no agent-shell buffer, discard the queue
+and mute.  Return the target."
+  (when (and codec-mode codec--pinned (eq codec-target-policy 'visible)
+             (not (codec--target-live-p)))
+    (setq codec--pinned nil)
+    (codec--log "the pinned target is gone; following the visible \
+agent-shell buffer"))
+  (when (and codec-mode (codec--follow-visible-p)
+             (not (and (or codec--held codec--keep-target)
+                       (codec--target-live-p))))
+    (let ((buffer (codec--visible-target)))
+      (unless (eq buffer codec--target)
+        (codec--set-target buffer))
+      (cond ((and buffer codec--muted-for-target)
+             (setq codec--muted-for-target nil)
+             (codec--set-muted nil)
+             (message "codec: sending to %s" (buffer-name buffer)))
+            ((and (null buffer) (not codec--muted))
+             (when codec--queue
+               (codec--log "discarded %d queued utterance(s)"
+                           (length codec--queue)))
+             (codec--clear-queue)
+             (codec--mute-for-target
+              (concat "codec: no agent-shell buffer; "
+                      (codec--muted-until)))))))
+  codec--target)
+
+(defun codec--major-mode-changed ()
+  "Unmute soon if a new agent-shell buffer ends a mute for lack of target."
+  (when (and codec-mode codec--muted-for-target (codec--follow-visible-p)
+             (derived-mode-p 'agent-shell-mode))
+    (run-at-time 0 nil #'codec--resolve-target)))
+
 (defun codec--read-target ()
   "Read an agent-shell buffer in the minibuffer."
   (let ((default (codec--pick-target)))
@@ -760,40 +880,80 @@ the listener works offline."
 
 (defun codec--set-target (buffer)
   "Make BUFFER the target and subscribe to its events.
-BUFFER nil means no target."
+BUFFER nil means no target.  A voice turn in the old target stays
+open, so that codec speaks its reply."
   (unless (eq buffer codec--target)
-    (codec--release-hold "the target changed"))
-  (codec--unsubscribe)
-  (codec--drop-voice-turn)
+    (codec--release-hold "the target changed")
+    (codec--log "target: %s" (if buffer (buffer-name buffer) "none")))
   (setq codec--target buffer)
-  (when buffer
-    ;; Not from inside agent-shell's own handling.
-    (codec--subscribe buffer 'turn-complete
-                      (lambda (event)
-                        (run-at-time 0 nil #'codec--turn-complete buffer
-                                     (alist-get :data event))))
-    (codec--subscribe buffer 'prompt-ready
-                      (lambda (_event)
-                        (run-at-time 0 nil #'codec--flush)))
-    (codec--subscribe buffer 'agent-message-chunk
-                      (lambda (event)
-                        (codec--add-chunk
-                         buffer (alist-get :text-chunk
-                                           (alist-get :data event)))))
-    (codec--subscribe buffer 'clean-up
-                      (lambda (_event)
-                        (run-at-time 0 nil #'codec--check-target))))
+  (codec--sync-subscriptions)
   (force-mode-line-update t))
 
+(defun codec--watched-p (buffer)
+  "Return non-nil if codec needs the events of BUFFER.
+That is the target, and each buffer with an open voice turn."
+  (and buffer
+       (or (eq buffer codec--target)
+           (codec--voice-turn-in buffer))
+       t))
+
+(defun codec--sync-subscriptions ()
+  "Subscribe to the buffers that `codec--watched-p' gives, and no others.
+Forget the voice turns in dead buffers first."
+  (dolist (turn (codec--voice-turns))
+    (unless (buffer-live-p (plist-get turn :buffer))
+      (codec--forget-voice-turn turn)))
+  (let (kept)
+    (pcase-dolist ((and subscription `(,buffer . ,token)) codec--subscriptions)
+      (if (and (buffer-live-p buffer) (codec--watched-p buffer))
+          (push subscription kept)
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (ignore-errors (agent-shell-unsubscribe :subscription token))))))
+    (setq codec--subscriptions (nreverse kept)))
+  (dolist (buffer (delete-dups
+                   (cons codec--target
+                         (mapcar (lambda (turn) (plist-get turn :buffer))
+                                 (codec--voice-turns)))))
+    (when (and (buffer-live-p buffer)
+               (not (assq buffer codec--subscriptions)))
+      (codec--subscribe-buffer buffer))))
+
+(defun codec--subscribe-buffer (buffer)
+  "Subscribe to the agent-shell events of BUFFER that codec needs."
+  ;; Not from inside agent-shell's own handling.
+  (codec--subscribe buffer 'turn-complete
+                    (lambda (event)
+                      (run-at-time 0 nil #'codec--turn-complete buffer
+                                   (alist-get :data event))))
+  (codec--subscribe buffer 'prompt-ready
+                    (lambda (_event)
+                      (run-at-time 0 nil #'codec--flush)))
+  (codec--subscribe buffer 'agent-message-chunk
+                    (lambda (event)
+                      (codec--add-chunk
+                       buffer (alist-get :text-chunk
+                                         (alist-get :data event)))))
+  (codec--subscribe buffer 'clean-up
+                    (lambda (_event)
+                      (run-at-time 0 nil #'codec--buffer-cleaned-up buffer))))
+
 (defun codec--subscribe (buffer event function)
-  "Call FUNCTION on each EVENT in agent-shell BUFFER while it is the target."
+  "Call FUNCTION on each EVENT in agent-shell BUFFER while codec needs it.
+See `codec--watched-p'."
   (push (cons buffer
               (agent-shell-subscribe-to
                :shell-buffer buffer :event event
                :on-event (lambda (data)
-                           (when (eq buffer codec--target)
+                           (when (codec--watched-p buffer)
                              (funcall function data)))))
         codec--subscriptions))
+
+(defun codec--buffer-cleaned-up (buffer)
+  "Forget the voice turn in BUFFER if it is dead, and check the target."
+  (unless (buffer-live-p buffer)
+    (codec--drop-voice-turn buffer))
+  (codec--check-target))
 
 (defun codec--unsubscribe ()
   "Remove all of codec's agent-shell event subscriptions."
@@ -804,15 +964,22 @@ BUFFER nil means no target."
   (setq codec--subscriptions nil))
 
 (defun codec--check-target ()
-  "Mute and tell the user if the target is gone."
-  (when (and codec-mode codec--target (not (codec--target-live-p)))
-    (codec--unsubscribe)
-    (setq codec--target nil)
-    (when codec--queue
-      (codec--log "discarded %d queued utterance(s)" (length codec--queue)))
-    (codec--clear-queue)
-    (codec--mute-for-target
-     "codec: the target agent-shell is gone; muted until `codec-set-target'")))
+  "Choose another target, or mute and tell the user, if the target is gone.
+With `codec-target-policy' `visible', a pinned target that is gone
+is no longer pinned, and codec chooses the visible agent-shell buffer.
+With `fixed', codec mutes until `codec-set-target'."
+  (when (and codec-mode (not (codec--target-live-p)))
+    (cond
+     ((eq codec-target-policy 'visible)
+      (codec--resolve-target))
+     (codec--target
+      (codec--set-target nil)
+      (when codec--queue
+        (codec--log "discarded %d queued utterance(s)" (length codec--queue)))
+      (codec--clear-queue)
+      (codec--mute-for-target
+       (concat "codec: the target agent-shell is gone; "
+               (codec--muted-until)))))))
 
 (defun codec--mute-for-target (message)
   "Mute because there is no live target, and show MESSAGE."
@@ -866,6 +1033,8 @@ The phrase must start at a word boundary."
 (defun codec--handle-utterance (text)
   "Send TEXT to the target, queue it, or discard it."
   (let ((text (string-trim (or text ""))))
+    (unless (string-empty-p text)
+      (codec--resolve-target))
     (cond
      ((string-empty-p text))
      (codec--muted
@@ -926,7 +1095,10 @@ This is what a phrase in `codec-cancel-phrases' does."
   "Send the queued transcripts to the target if it is not busy.
 They go as one voice prompt.  While the target is busy, try again
 every `codec-queue-retry-interval' seconds.  RETRY non-nil means this
-is such a try, which does not log the deferral again."
+is such a try, which does not log the deferral again.  Choose the
+target again first; see `codec-target-policy'."
+  (when codec--queue
+    (codec--resolve-target))
   (cond
    ((null codec--queue) (codec--cancel-flush-timer))
    ((not (codec--target-live-p))
@@ -1146,7 +1318,9 @@ busy, the held text goes to the queue instead."
     (if (string-empty-p transcript)
         (message "codec: nothing to send")
       (setq codec--queue (append codec--queue (list transcript)))
-      (codec--flush)
+      ;; The held prompt goes to the buffer that held it.
+      (let ((codec--keep-target t))
+        (codec--flush))
       (when codec--queue
         (message "codec: agent busy; queued %d utterance(s)"
                  (length codec--queue))))))
@@ -1183,38 +1357,68 @@ reply, or nil before the first chunk; :position, the value of
 non-nil once codec started to speak the summary before the end of
 the turn.")
 
+(defvar codec--earlier-voice-turns nil
+  "Open voice turns in buffers other than that of `codec--voice-turn'.
+Each is a plist as `codec--voice-turn' is, at most one per buffer.")
+
+(defun codec--voice-turns ()
+  "Return all open voice turns, the last one first."
+  (if codec--voice-turn
+      (cons codec--voice-turn codec--earlier-voice-turns)
+    codec--earlier-voice-turns))
+
+(defun codec--voice-turn-in (buffer)
+  "Return the open voice turn in BUFFER, or nil."
+  (seq-find (lambda (turn) (eq (plist-get turn :buffer) buffer))
+            (codec--voice-turns)))
+
 (defun codec--begin-voice-turn (buffer)
-  "Start to collect the reply in BUFFER to a voice prompt."
-  (codec--drop-voice-turn)
+  "Start to collect the reply in BUFFER to a voice prompt.
+This replaces an open voice turn in BUFFER.  An open voice turn in
+another buffer stays open."
+  (when-let* ((turn (codec--voice-turn-in buffer)))
+    (codec--forget-voice-turn turn))
+  (when codec--voice-turn
+    (push codec--voice-turn codec--earlier-voice-turns))
+  ;; Every key is present, so that `plist-put' changes the turn in place.
   (setq codec--voice-turn (list :buffer buffer :chunks nil :start nil
                                 :position codec-spoken-position
-                                :spoken nil)))
+                                :spoken nil))
+  (codec--sync-subscriptions))
 
-(defun codec--drop-voice-turn ()
-  "Forget the voice turn in progress, if any."
-  (when-let* ((start (plist-get codec--voice-turn :start)))
+(defun codec--forget-voice-turn (turn)
+  "Forget the voice TURN, without a change to the subscriptions."
+  (when-let* ((start (plist-get turn :start)))
     (set-marker start nil))
-  (setq codec--voice-turn nil))
+  (if (eq turn codec--voice-turn)
+      (setq codec--voice-turn nil)
+    (setq codec--earlier-voice-turns (delq turn codec--earlier-voice-turns))))
+
+(defun codec--drop-voice-turn (&optional buffer)
+  "Forget the open voice turn in BUFFER, or all of them if BUFFER is nil.
+Stop the subscriptions that only that turn needed."
+  (dolist (turn (codec--voice-turns))
+    (when (or (null buffer) (eq buffer (plist-get turn :buffer)))
+      (codec--forget-voice-turn turn)))
+  (codec--sync-subscriptions))
 
 (defun codec--add-chunk (buffer chunk)
   "Add the text CHUNK of the reply in BUFFER if it is a voice turn.
 CHUNK is nil for a block that is not text."
-  (let ((turn codec--voice-turn))
-    (when (and turn (eq buffer (plist-get turn :buffer)) (stringp chunk))
+  (let ((turn (codec--voice-turn-in buffer)))
+    (when (and turn (stringp chunk))
       (unless (plist-get turn :start)
-        (setq turn (plist-put turn :start (with-current-buffer buffer
-                                            (copy-marker (point-max))))))
-      (setq codec--voice-turn
-            (plist-put turn :chunks (cons chunk (plist-get turn :chunks))))
-      (codec--maybe-speak-early chunk))))
+        (plist-put turn :start (with-current-buffer buffer
+                                 (copy-marker (point-max)))))
+      (plist-put turn :chunks (cons chunk (plist-get turn :chunks)))
+      (codec--maybe-speak-early turn chunk))))
 
-(defun codec--maybe-speak-early (chunk)
-  "Speak the first summary of the voice turn if CHUNK completed it.
+(defun codec--maybe-speak-early (turn chunk)
+  "Speak the first summary of the voice TURN if CHUNK completed it.
 Only when the summary goes at the top; see `codec-spoken-position'.
 A summary with nothing speakable in it is left for the end of the
 turn, which then says `codec-no-summary-text'."
-  (let ((turn codec--voice-turn)
-        (close codec-spoken-close))
+  (let ((close codec-spoken-close))
     (when (and codec-mode
                (eq (plist-get turn :position) 'top)
                (not (plist-get turn :spoken))
@@ -1226,7 +1430,7 @@ turn, which then says `codec-no-summary-text'."
                            t))
                   (speech (codec--speakable spoken))
                   ((not (string-empty-p speech))))
-        (setq codec--voice-turn (plist-put turn :spoken t))
+        (plist-put turn :spoken t)
         (codec-speak speech)))))
 
 (defun codec--turn-complete (buffer data)
@@ -1244,22 +1448,21 @@ DATA is the data of agent-shell's turn-complete event."
 DATA is the data of the turn-complete event.  Speak nothing if the
 turn was cancelled, or if codec already speaks the summary from the
 top of the reply."
-  (let ((turn codec--voice-turn))
-    (when (and turn (eq buffer (plist-get turn :buffer)))
-      (let* ((first (eq (plist-get turn :position) 'top))
-             (text (apply #'concat (reverse (plist-get turn :chunks))))
-             (spoken (codec-extract-spoken text first))
-             (speech (and spoken (codec--speakable spoken)))
-             (start (plist-get turn :start)))
-        (when (and spoken start (buffer-live-p buffer))
-          (codec--mark-spoken buffer start first))
-        (codec--drop-voice-turn)
-        (unless (or (plist-get turn :spoken)
-                    (equal (alist-get :stop-reason data) "cancelled"))
-          (cond ((and speech (not (string-empty-p speech)))
-                 (codec-speak speech))
-                (codec-no-summary-text
-                 (codec-speak codec-no-summary-text))))))))
+  (when-let* ((turn (codec--voice-turn-in buffer)))
+    (let* ((first (eq (plist-get turn :position) 'top))
+           (text (apply #'concat (reverse (plist-get turn :chunks))))
+           (spoken (codec-extract-spoken text first))
+           (speech (and spoken (codec--speakable spoken)))
+           (start (plist-get turn :start)))
+      (when (and spoken start (buffer-live-p buffer))
+        (codec--mark-spoken buffer start first))
+      (codec--drop-voice-turn buffer)
+      (unless (or (plist-get turn :spoken)
+                  (equal (alist-get :stop-reason data) "cancelled"))
+        (cond ((and speech (not (string-empty-p speech)))
+               (codec-speak speech))
+              (codec-no-summary-text
+               (codec-speak codec-no-summary-text)))))))
 
 (defun codec--first-index (needle haystack &optional start)
   "Return where the first NEEDLE in HAYSTACK at or after START starts.

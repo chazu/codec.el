@@ -107,6 +107,7 @@
          (codec-spoken-max-chars 400)
          (codec-no-summary-text "Reply ready.")
          (codec-hide-spoken nil)
+         (codec-target-policy (quote fixed))
          (codec-spoken-position 'top)
          (codec-voice-preamble nil)
          (process-environment process-environment)
@@ -2707,6 +2708,315 @@ as nerd-icons does, and signals an error for other names."
         (setq updates 0)
         (codec--set-target shell)
         (should (> updates 0))))))
+
+;;;; Visible target
+
+(defmacro codec-test--with-visible (&rest body)
+  "Run BODY as `codec-test--with-env' does, with the policy `visible'.
+BODY starts with one window, and the windows come back after it."
+  (declare (indent 0) (debug t))
+  `(codec-test--with-env
+     (let ((codec-target-policy 'visible))
+       (save-window-excursion
+         (delete-other-windows)
+         ,@body))))
+
+(defun codec-test--show-below (buffer)
+  "Show BUFFER in a new window below the selected one; return that window."
+  (let ((window (split-window)))
+    (set-window-buffer window buffer)
+    window))
+
+(defun codec-test--sent-buffers ()
+  "Return the buffers that got a voice prompt, oldest first."
+  (mapcar (lambda (call) (plist-get call :shell-buffer))
+          (seq-filter (lambda (call) (plist-get call :submit))
+                      (reverse codec-test--sent))))
+
+(defun codec-test--target-log-lines ()
+  "Return the \"target:\" lines of `codec-log-buffer', oldest first."
+  (with-current-buffer (get-buffer-create codec-log-buffer)
+    (seq-filter (lambda (line) (string-match-p "codec: target: " line))
+                (split-string (buffer-string) "\n" t))))
+
+(ert-deftest codec-test-visible-is-default ()
+  (should (eq (default-value 'codec-target-policy) 'visible)))
+
+(ert-deftest codec-test-visible-target-follows-selected-window ()
+  (codec-test--with-visible
+    (with-current-buffer (get-buffer-create codec-log-buffer)
+      (erase-buffer))
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*"))
+           (window-a (progn (switch-to-buffer a) (selected-window)))
+           (window-b (codec-test--show-below b)))
+      ;; The current buffer does not count, only the windows.
+      (codec-test--start b)
+      (should (eq codec--target a))
+      (codec--handle-utterance "first")
+      (codec--handle-utterance "second")
+      (select-window window-b)
+      (codec--handle-utterance "third")
+      (should (eq codec--target b))
+      (select-window window-a)
+      (codec--handle-utterance "fourth")
+      (should (equal (codec-test--sent-buffers) (list a a b a)))
+      ;; One log line for each change, not for each send.
+      (should (equal (length (codec-test--target-log-lines)) 3))
+      (should (string-suffix-p "target: *agent-shell b*"
+                               (nth 1 (codec-test--target-log-lines))))
+      ;; b keeps its subscriptions while its voice turn is open.
+      (should (equal (length (seq-filter (lambda (s) (eq (car s) a))
+                                         codec--subscriptions))
+                     4))
+      (should (assq b codec--subscriptions))
+      (codec-test--fire b 'turn-complete '((:stop-reason . "cancelled")))
+      (should (codec-test--wait-for (lambda () (null (codec--voice-turn-in b)))))
+      (should-not (assq b codec--subscriptions))
+      (should (equal (length codec-test--unsubscribed) 4)))))
+
+(ert-deftest codec-test-visible-target-order ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*"))
+           (notes (get-buffer-create "*codec notes*"))
+           (window-a (progn (switch-to-buffer a) (selected-window)))
+           (window-b (codec-test--show-below b))
+           (window-notes (codec-test--show-below notes)))
+      ;; The selected window wins.
+      (select-window window-b)
+      (should (eq (codec--visible-target) b))
+      ;; Else the window of the frame selected last.
+      (select-window window-notes)
+      (should (eq (codec--visible-target) b))
+      (select-window window-a)
+      (select-window window-notes)
+      (should (eq (codec--visible-target) a))
+      ;; Else the last target, if it is live.
+      (delete-other-windows)
+      (let ((codec--target b))
+        (should (eq (codec--visible-target) b)))
+      ;; Else the agent-shell buffer used last.
+      (switch-to-buffer b)
+      (switch-to-buffer a)
+      (switch-to-buffer notes)
+      (should (eq (codec--visible-target) a))
+      (kill-buffer a)
+      (kill-buffer b)
+      (should-not (codec--visible-target)))))
+
+(ert-deftest codec-test-visible-new-shell-after-kill ()
+  (codec-test--with-visible
+    (let ((old (codec-test--shell "*agent-shell old*")))
+      (switch-to-buffer old)
+      (codec-test--start)
+      (should (eq codec--target old))
+      ;; As when rat-kingdom restarts its king.
+      (codec-test--fire old 'clean-up)
+      (kill-buffer old)
+      (let ((new (codec-test--shell "*agent-shell new*")))
+        (switch-to-buffer new)
+        (accept-process-output nil 0.05)
+        (should (eq codec--target new))
+        (should-not codec--muted)
+        (codec--handle-utterance "hello")
+        (should (equal (codec-test--sent-texts)
+                       (list (codec-wrap-transcript "hello"))))
+        (should (equal (codec-test--sent-buffers) (list new)))
+        (should (eq (codec-state) 'listening))))))
+
+(ert-deftest codec-test-visible-killed-target-without-event ()
+  (codec-test--with-visible
+    (let ((old (codec-test--shell "*agent-shell old*")))
+      (switch-to-buffer old)
+      (codec-test--start)
+      (kill-buffer old)
+      (let ((new (codec-test--shell "*agent-shell new*")))
+        (switch-to-buffer new)
+        (codec--handle-utterance "hello")
+        (should (equal (codec-test--sent-buffers) (list new)))
+        (should-not codec--muted)))))
+
+(ert-deftest codec-test-visible-no-shell-mutes-until-one-is-shown ()
+  (codec-test--with-visible
+    (with-temp-buffer
+      (codec-test--start))
+    (should-not codec--target)
+    (should (eq (codec-state) 'muted))
+    (should codec--muted-for-target)
+    (should (string-match-p "no agent-shell buffer; muted until there is one"
+                            (car codec-test--messages)))
+    (should-error (codec-unmute) :type 'user-error)
+    (codec--handle-utterance "lost")
+    (should-not codec-test--sent)
+    (should (eq (codec-state) 'muted))
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (switch-to-buffer shell)
+      (codec--handle-utterance "hello")
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "hello"))))
+      (should (equal (codec-test--sent-buffers) (list shell)))
+      (should-not codec--muted-for-target)
+      (should (eq (codec-state) 'listening))
+      (should (equal (car codec-test--commands) "unmute")))))
+
+(ert-deftest codec-test-visible-new-shell-unmutes-at-once ()
+  (codec-test--with-visible
+    (let ((old (codec-test--shell "*agent-shell old*")))
+      (switch-to-buffer old)
+      (codec-test--start)
+      (codec-test--fire old 'clean-up)
+      (kill-buffer old)
+      ;; No agent-shell buffer is left.
+      (should (codec-test--wait-for (lambda () codec--muted-for-target)))
+      (should (string-match-p "muted until there is one"
+                              (car codec-test--messages)))
+      ;; A new one unmutes codec, before any utterance.
+      (let ((new (codec-test--shell "*agent-shell new*")))
+        (should (codec-test--wait-for (lambda () (eq (codec-state) 'listening))))
+        (should (eq codec--target new))
+        (should (equal (car codec-test--commands) "unmute"))))))
+
+(ert-deftest codec-test-visible-user-mute-stays ()
+  (codec-test--with-visible
+    (let ((shell (codec-test--shell "*agent-shell a*")))
+      (switch-to-buffer shell)
+      (codec-test--start)
+      (codec-mute)
+      (codec--handle-utterance "hello")
+      (should-not codec-test--sent)
+      (should (eq (codec-state) 'muted)))))
+
+(ert-deftest codec-test-visible-reply-spoken-from-earlier-buffer ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*"))
+           (window-b (progn (switch-to-buffer a) (codec-test--show-below b))))
+      (codec-test--start)
+      (codec--handle-utterance "Question for a.")
+      (select-window window-b)
+      (codec--handle-utterance "Question for b.")
+      (should (equal (codec-test--sent-buffers) (list a b)))
+      (should (eq codec--target b))
+      ;; Both turns are open, and codec gets the events of both buffers.
+      (should (codec--voice-turn-in a))
+      (should (eq (plist-get codec--voice-turn :buffer) b))
+      (should (assq a codec--subscriptions))
+      (should (assq b codec--subscriptions))
+      (codec-test--fire-reply a '("<spoken>From a.</spoken> More."))
+      (should (codec-test--wait-for (lambda () (null (codec--voice-turn-in a)))))
+      (should (equal (codec-test--speech) "From a."))
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      ;; a is not the target and has no open turn now.
+      (should-not (assq a codec--subscriptions))
+      (codec-test--fire-reply b '("<spoken>From b.</spoken> More."))
+      (should (codec-test--wait-for (lambda () (null codec--voice-turn))))
+      (should (codec-test--wait-for (lambda () (not (codec--speaking-p)))))
+      (should (equal (codec-test--tts-runs) '(("From a.") ("From b.")))))))
+
+(ert-deftest codec-test-visible-new-prompt-replaces-turn-in-same-buffer ()
+  (codec-test--with-visible
+    (let ((a (codec-test--shell "*agent-shell a*")))
+      (switch-to-buffer a)
+      (codec-test--start)
+      (codec--handle-utterance "first")
+      (codec--handle-utterance "second")
+      (should (equal (length (codec--voice-turns)) 1))
+      (codec-test--fire-reply a '("<spoken>Done.</spoken>"))
+      (should (codec-test--wait-for (lambda () (null (codec--voice-turns)))))
+      (should (equal (codec-test--speech) "Done.")))))
+
+(ert-deftest codec-test-visible-reply-in-killed-buffer-is-forgotten ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*"))
+           (window-b (progn (switch-to-buffer a) (codec-test--show-below b))))
+      (codec-test--start)
+      (codec--handle-utterance "Question for a.")
+      (select-window window-b)
+      (codec--handle-utterance "Question for b.")
+      (codec-test--fire a 'clean-up)
+      (kill-buffer a)
+      (should (codec-test--wait-for (lambda () (null (codec--voice-turn-in a)))))
+      (should (eq codec--target b))
+      (should (codec--voice-turn-in b)))))
+
+(ert-deftest codec-test-visible-hold-keeps-target ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*"))
+           (window-b (progn (switch-to-buffer a) (codec-test--show-below b))))
+      (codec-test--start)
+      (codec--handle-utterance "Fix the login bug, hold please.")
+      (select-window window-b)
+      (codec--handle-utterance "and add a test.")
+      ;; The held prompt went to the buffer that holds it.
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript
+                            "Fix the login bug\n\nand add a test."))))
+      (should (equal (codec-test--sent-buffers) (list a)))
+      ;; Then codec follows the visible buffer again.
+      (codec--handle-utterance "next")
+      (should (equal (codec-test--sent-buffers) (list a b))))))
+
+(ert-deftest codec-test-visible-target-change-releases-hold-when-gone ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*")))
+      (switch-to-buffer a)
+      (codec-test--show-below b)
+      (codec-test--start)
+      (codec--handle-utterance "Fix the login bug, hold please.")
+      (should codec--held)
+      (kill-buffer a)
+      (codec--handle-utterance "hello")
+      (should-not codec--held)
+      (should (equal (codec-test--sent-buffers) (list b)))
+      (should (equal (codec-test--sent-texts)
+                     (list (codec-wrap-transcript "hello")))))))
+
+(ert-deftest codec-test-visible-set-target-pins ()
+  (codec-test--with-visible
+    (let* ((a (codec-test--shell "*agent-shell a*"))
+           (b (codec-test--shell "*agent-shell b*")))
+      (switch-to-buffer a)
+      (codec-test--start)
+      (should (eq codec--target a))
+      ;; Pinned: b gets the prompt although a is in the selected window.
+      (codec-set-target b)
+      (should codec--pinned)
+      (codec--handle-utterance "one")
+      ;; nil ends the pin.
+      (codec-set-target nil)
+      (should-not codec--pinned)
+      (should (eq codec--target a))
+      (codec--handle-utterance "two")
+      ;; A pinned buffer that is killed ends the pin too.
+      (codec-set-target b)
+      (kill-buffer b)
+      (codec--handle-utterance "three")
+      (should-not codec--pinned)
+      (should (equal (codec-test--sent-buffers) (list b a a)))
+      (should-not codec--muted))))
+
+(ert-deftest codec-test-fixed-set-target-nil-is-error ()
+  (codec-test--with-env
+    (let ((a (codec-test--shell "*agent-shell a*")))
+      (codec-test--start a)
+      (should-error (codec-set-target nil) :type 'user-error)
+      (should (eq codec--target a)))))
+
+(ert-deftest codec-test-fixed-ignores-windows ()
+  (codec-test--with-env
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((a (codec-test--shell "*agent-shell a*"))
+             (b (codec-test--shell "*agent-shell b*")))
+        (switch-to-buffer a)
+        (codec-test--start b)
+        (should (eq codec--target b))
+        (codec--handle-utterance "hello")
+        (should (equal (codec-test--sent-buffers) (list b)))))))
 
 (provide 'codec-test)
 ;;; codec-test.el ends here

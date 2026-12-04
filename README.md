@@ -130,7 +130,7 @@ not in the list at all, your Emacs build may lack
 | `codec-push-to-talk-start` | Capture the microphone while the pedal is held. Turns `codec-mode` on if it is off. |
 | `codec-push-to-talk-stop`  | Stop the capture and send what you said as one message. |
 | `codec-stop-speaking` | Stop the speech at once and listen again (barge-in).       |
-| `codec-set-target` | Send voice prompts to another agent-shell buffer.             |
+| `codec-set-target` | Pin the agent-shell buffer that gets voice prompts. With `C-u`, follow the buffer you see again. |
 | `codec-mute`       | Stop sending. The listener discards audio.                    |
 | `codec-unmute`     | Start sending again.                                          |
 | `codec-speak`      | Speak a text. Use it to test the TTS setup.                   |
@@ -243,11 +243,38 @@ codec stops the capture after `codec-push-to-talk-max-hold` seconds
 line to `*codec-listener-log*`. To stop it before that time, press and
 release the center pedal again, or turn `codec-mode` off.
 
-**Target.** When you turn on `codec-mode`, the target is the current
-agent-shell buffer, or else the agent-shell buffer you selected most
-recently. If there is no agent-shell buffer, codec starts muted. If the
-target buffer is killed, codec shows a message and stays muted until
-you run `codec-set-target`.
+**Target.** codec sends each voice prompt to the agent-shell buffer
+that you see. It chooses the target again each time it sends, in this
+order:
+
+1. The agent-shell buffer in the selected window.
+2. An agent-shell buffer in a window of the selected frame. If there
+   are more, the window that you selected last wins.
+3. An agent-shell buffer in a window of another frame.
+4. The last target, if it is live.
+5. The agent-shell buffer that you used last.
+
+If you kill the target buffer, the next voice prompt goes to the next
+buffer in this list. If there is no agent-shell buffer, codec mutes
+itself. It unmutes as soon as an agent-shell buffer exists, so you do
+not have to run `codec-set-target` after a restart.
+`*codec-listener-log*` records each change of the target.
+
+While codec holds a prompt (see **Hold**), the target stays. codec
+speaks the reply to a voice prompt also when the target changed before
+the reply ended. If two replies end at the same time, the speech of the
+second stops the first.
+
+Run `codec-set-target` to pin one buffer. Then codec sends to it also
+when you see another one. The pin stops when you kill that buffer,
+when you turn `codec-mode` off, or when you run `C-u M-x
+codec-set-target`. After `codec-set-target`, codec does not speak a
+reply that is still in progress in the old target.
+
+To get the old behaviour, set `codec-target-policy` to `fixed`. Then
+the target is the agent-shell buffer that is current when you turn on
+`codec-mode`, or else the one that you selected last. If you kill it,
+codec stays muted until you run `codec-set-target`.
 
 **Cancel.** Say "scratch that" or "cancel" (`codec-cancel-phrases`) as
 a whole utterance. codec sends nothing, discards queued utterances, and
@@ -404,6 +431,7 @@ The listener's stderr and codec's own log go to `*codec-listener-log*`.
 | `codec-indicator-icons`     | see above       | nerd-icons name for each state of `codec-indicator-mode`. |
 | `codec-indicator-text`      | see above       | Text for each state, without nerd-icons. |
 | `codec-indicator-use-icons` | `t`             | `nil` shows the text, also with nerd-icons. |
+| `codec-target-policy`       | `visible`       | `visible` sends to the agent-shell buffer you see; `fixed` keeps the buffer chosen at start. See **Target**. |
 | `codec-queue-retry-interval`| `1`             | Seconds between checks of a busy agent while utterances are queued. |
 | `codec-after-send-functions`| `nil`           | Called with the buffer and transcript after each voice prompt. |
 | `codec-tts-backend`         | `say`           | `say`, `piper`, or `nil` to speak nothing. |

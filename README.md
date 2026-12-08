@@ -156,14 +156,44 @@ previous one. Set it to `nil` to act on each call.
 
 ### Three pedals
 
-For a three-pedal USB foot switch (PCsensor), program the pedals with
+codec works with two three-pedal USB foot switches: a PCsensor pedal
+and the Kinesis Savant Elite2. Program either one to send the same
+events. Then the same Emacs bindings work for both.
+
+**PCsensor.** Program the pedals with
 [footswitch](https://github.com/rgerganov/footswitch):
 
 ```sh
 footswitch -1 -m shift -k f10 -2 -b mouse_middle -3 -m shift -k f12
 ```
 
-Then bind them:
+**Kinesis Savant Elite2.** This pedal needs no extra software. It keeps
+its settings in a text file on a small built-in drive. The factory
+settings are left click, double left click and right click. To program
+it:
+
+1. Move the slide switch on the bottom of the pedal to program mode. A
+   drive with the name `KINESIS FP` mounts.
+2. Open `active/pedals.txt` on that drive.
+3. Replace the `lpedal`, `mpedal` and `rpedal` lines with these lines:
+
+   ```
+   {lpedal}>{-shift}{F10}{+shift}
+   [mpedal]>[mmouse]
+   {rpedal}>{-shift}{F12}{+shift}
+   ```
+
+4. Save the file as plain text.
+5. Eject the drive.
+6. Move the slide switch back to play mode.
+
+`[mmouse]` holds the middle button while you hold the center pedal, so
+push to talk works. The left and right lines are macros (in curly
+braces). A held macro does not repeat, so one press gives one event.
+The drive keeps the factory settings in
+`active/backup of default pedals.txt`.
+
+Then bind the pedals:
 
 ```elisp
 (keymap-global-set "S-<f10>" #'codec-cancel)
@@ -188,7 +218,8 @@ and `mouse-2` (or `drag-mouse-2` if the pointer moved) on release.
 
 Use the plain middle button, without a modifier. On the tested
 PCsensor pedal, a modifier with a mouse button (ctrl + middle click)
-does not get to Emacs on macOS.
+does not get to Emacs on macOS. We did not test a modifier with a
+mouse button on the Savant Elite2.
 
 - These bindings replace the middle-click paste
   (`mouse-yank-primary`) in Emacs.
